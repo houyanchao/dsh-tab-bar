@@ -1,5 +1,3 @@
-![DSH 深色界面中，顶部会话标签按项目分组显示](./docs/workspace-tabs-preview.png)
-
 <div align="center">
 
 <!-- <img src="./docs/deepseek-harness-tab-bar-banner-v2.png" alt="DeepSeek Harness 会话标签栏插件，鲸鱼娘展示可点击切换的会话标签页"> -->
