@@ -548,6 +548,25 @@
 
 .add svg, .about svg { width: 16px; height: 16px; }
 
+/* The host Toast portals to body and exposes only its icon for customization. */
+[role='alert']:has(.refreshToastIcon) {
+  top: 60px;
+  gap: 8px;
+  padding: 6px 14px 6px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, ButtonBorder);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-3, Canvas);
+  box-shadow: var(--dsw-shadow-lv2, 0 3px 10px rgb(0 0 0 / 8%));
+  color: var(--dsw-alias-label-primary, CanvasText);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.refreshToastIcon {
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #238751) 72%, var(--dsw-alias-label-primary, CanvasText));
+}
+
 /* Portalled to the page body, so it reads the host tokens rather than the strip's. */
 .error {
   position: fixed;

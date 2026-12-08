@@ -10,7 +10,6 @@ import { TabStrip } from './TabStrip.tsx'
 import { createTimelineInstaller } from './timelineInstaller.ts'
 import { createNavigationTabs } from './navigationTabs.tsx'
 import { monitorPluginUpdates } from './updates.ts'
-import { WorkspaceLabel } from './WorkspaceLabel.tsx'
 import { NS, en, zh, type TabKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -73,16 +72,11 @@ export function apply(ctx: Context): void {
       const { contextMenus } = inner as unknown as { contextMenus: HostContextMenus }
       inner.effect(() => menu.attach(contextMenus), 'dsh-tab-bar: tab menu')
     })
-    const removeWorkspaceLabel = ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
-      name: 'conversation.session.header.actions', id: 'dsh-tab-bar-workspace', order: -20,
-      locale: NS, inject: () => ({ controller }),
-    }, WorkspaceLabel))
     const removeTabStrip = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
       name: 'shell.overlay', id: 'dsh-tab-bar', locale: NS, inject: () => ({ controller, menu, installer, updates, navigation }),
     }, TabStrip))
     return () => {
       removeTabStrip()
-      removeWorkspaceLabel()
       void sharedMenu.dispose()
       void status.dispose()
       controller.dispose()

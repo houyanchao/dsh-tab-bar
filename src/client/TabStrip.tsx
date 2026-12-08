@@ -800,10 +800,10 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
   )}
   {refreshToast !== null && (
     <Toast key={refreshToast.sequence} anchor={strip.current} text={t('toast.refreshDone')} holdMs={1800} onDone={dismissRefreshToast}
-      icon={<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
-        strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
-        style={{ color: 'var(--dsw-alias-state-success-primary, #238751)' }} aria-hidden="true"
-      ><circle cx="8" cy="8" r="6" /><path d="m5.3 8 1.8 1.8 3.6-3.6" /></svg>}
+      icon={<svg className={css.refreshToastIcon} width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <circle cx="9" cy="9" r="9" fill="currentColor" fillOpacity=".15" />
+        <path d="m5 9 2.6 2.6L13 6.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>}
     />
   )}
   {hint && createPortal(
