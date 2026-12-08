@@ -55,6 +55,7 @@ export interface TabController {
   getSnapshot(): TabSnapshot
   subscribeWorkspaceSessions(notify: () => void): () => void
   getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[]
+  getSessionUpdatedAt(id: string): number | undefined
   observePanel(id: string | null): void
   /** A newly forked session opens immediately after its source tab, if still open. */
   open(id: string, forkedFrom?: string): void
@@ -903,6 +904,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   return {
     getSnapshot: () => snapshot,
     getWorkspaceSessions,
+    getSessionUpdatedAt: id => sessions.list.getSnapshot().byId[id]?.updatedAt,
     subscribeWorkspaceSessions(notify) {
       if (disposed) return () => {}
       workspaceSessionListeners.add(notify)

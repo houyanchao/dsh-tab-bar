@@ -73,7 +73,7 @@ export function apply(ctx: Context): void {
       inner.effect(() => menu.attach(contextMenus), 'dsh-tab-bar: tab menu')
     })
     const removeTabStrip = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-      name: 'shell.overlay', id: 'dsh-tab-bar', locale: NS, inject: () => ({ controller, menu, installer, updates, navigation }),
+      name: 'shell.overlay', id: 'dsh-tab-bar', locale: NS, inject: () => ({ controller, menu, installer, updates, navigation, workspaceText }),
     }, TabStrip))
     return () => {
       removeTabStrip()

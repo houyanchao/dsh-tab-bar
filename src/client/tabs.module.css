@@ -601,6 +601,36 @@
   animation: hint-in 150ms var(--ds-ease-in-out, ease-in-out);
 }
 
+.tabHint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 3px;
+  box-sizing: border-box;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 9px 13px;
+  border: 1px solid var(--dsw-alias-border-l2, ButtonBorder);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-3, Canvas);
+  color: var(--dsw-alias-label-primary, CanvasText);
+  box-shadow: var(--dsw-shadow-lv2, 0 3px 10px rgb(0 0 0 / 8%));
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.hintMeta {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  column-gap: 6px;
+  align-items: start;
+  color: var(--dsw-alias-label-secondary, GrayText);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+.hintMeta > svg { margin-block-start: 2px; }
+
 @keyframes hint-in {
   from { opacity: 0; }
 }

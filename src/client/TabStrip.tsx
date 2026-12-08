@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DOMAttributes, type PointerEvent as ReactPointerEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { createPortal, flushSync } from 'react-dom'
-import { Menu, StateDot, Toast, type MenuItem } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Menu, relativeTime, StateDot, Toast, type MenuItem } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { PropsRuntime, Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import { EMPTY_PANEL_ID, type SessionTab, type TabController, type TabSnapshot } from './controller.ts'
@@ -22,6 +22,23 @@ import compactHeader from './compactHeader.module.css'
 const conversationSelector = '[data-slot="main.conversation"] > [data-phase], [data-dsh-tab-bar-empty]'
 
 type StripTab = SessionTab & { readonly panel?: NavigationTab }
+type HintContent = string | { sessionId: string }
+
+const hintIcons = {
+  workspace: <path d="M2 5.5V4a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" />,
+  activity: <><circle cx="8" cy="8" r="6" /><path d="M8 4.5V8l2.5 1.5" /></>,
+}
+
+function HintRow({ icon, text }: { icon: keyof typeof hintIcons, text?: string }) {
+  if (!text) return null
+  return <div className={css.hintMeta}>
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+      strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      {hintIcons[icon]}
+    </svg>
+    <span>{text}</span>
+  </div>
+}
 
 const statusLabels = {
   question: 'tab.waitingAnswer',
@@ -134,11 +151,12 @@ export interface TabStripProps extends Pick<PropsRuntime<'shell.overlay'>, 'useP
   updates: PluginUpdateStore
   navigation: NavigationTabs
   t: Translate<TabKey>
+  workspaceText: Translate
 }
 
 const noContextMenu = () => undefined
 
-export function TabStrip({ controller, menu, installer, updates, navigation, t, usePanelInfo, useContextMenu = noContextMenu }: TabStripProps) {
+export function TabStrip({ controller, menu, installer, updates, navigation, t, workspaceText, usePanelInfo, useContextMenu = noContextMenu }: TabStripProps) {
   const contextMenu = useContextMenu()
   const panelId = usePanelInfo(panel => panel.activePanelId)
   useLayoutEffect(() => {
@@ -155,10 +173,26 @@ export function TabStrip({ controller, menu, installer, updates, navigation, t, 
     : panelTabs, [panelTabs, restoringPanelIds])
   if ((!snapshot.restoringTabIds && !snapshot.tabs.length && !panelTabs.length) || (navigationPage && !activePanel)) return null
   return <OpenTabStrip controller={controller} menu={menu} installer={installer} updates={updates}
-    navigation={navigation} t={t} snapshot={snapshot} panelTabs={visiblePanels} activePanel={activePanel} contextMenu={contextMenu} />
+    navigation={navigation} t={t} workspaceText={workspaceText} snapshot={snapshot} panelTabs={visiblePanels} activePanel={activePanel} contextMenu={contextMenu} />
 }
 
-function OpenTabStrip({ controller, menu: menuBridge, installer, updates, navigation, t, snapshot, panelTabs, activePanel, contextMenu }:
+function useActivityAge(controller: TabController, id: string | undefined, workspaceText: Translate) {
+  const subscribe = useCallback((notify: () => void) => {
+    if (!id) return () => {}
+    const unsubscribe = controller.subscribeWorkspaceSessions(notify)
+    const timer = window.setInterval(notify, 60_000)
+    return () => { window.clearInterval(timer); unsubscribe() }
+  }, [controller, id])
+  return useSyncExternalStore(subscribe, () => {
+    const at = id && controller.getSessionUpdatedAt(id)
+    if (!at || !Number.isFinite(at) || at < 0) return undefined
+    const { unit, n } = relativeTime(at, Date.now())
+    if (unit === 'now') return workspaceText('time.now')
+    return workspaceText('time.ago', { t: workspaceText(`time.${unit}`, { n }) })
+  })
+}
+
+function OpenTabStrip({ controller, menu: menuBridge, installer, updates, navigation, t, workspaceText, snapshot, panelTabs, activePanel, contextMenu }:
 Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot, panelTabs: readonly NavigationTab[], activePanel?: NavigationTab, contextMenu?: WorkspaceContextMenu }) {
   const attachment = useTabMount(activePanel !== undefined)
   const mount = attachment?.seat ?? null
@@ -201,9 +235,9 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
   // The tab holding keyboard focus. Arrow keys move it without opening the session.
   const [focusedId, setFocusedId] = useState<string | null>(null)
   const [previewWorkspaceId, setPreviewWorkspaceId] = useState<string | null>(null)
-  const hintNode = useRef<HTMLSpanElement>(null)
+  const hintNode = useRef<HTMLDivElement>(null)
   const hintTimer = useRef<number | undefined>(undefined)
-  const [hint, setHint] = useState<{ readonly text: string, readonly anchor: HTMLElement } | null>(null)
+  const [hint, setHint] = useState<{ content: HintContent, anchor: HTMLElement } | null>(null)
   const [menu, setMenu] = useState<{ tabId: string, anchor: DOMRect, returnFocus: HTMLElement | null } | null>(null)
   const menuAnchor = menu?.anchor
   const getMenuAnchor = useCallback(() => menuAnchor ?? null, [menuAnchor])
@@ -218,23 +252,48 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     for (const animation of workspaceAnimations.current) animation.cancel()
   }, [])
 
-  const showHint = (anchor: HTMLElement, text: string, delay: number): void => {
+  const workspacesById = new Map(workspaces.map(workspace => [workspace.id, workspace]))
+  const workspaceName = (id: string) => workspacesById.get(id)?.name ?? (id || t('workspace.ungrouped'))
+  const tabTitle = (tab: StripTab) => tab.title.trim() || t('tab.untitled')
+  const content = hint?.content
+  const hintedTab = typeof content === 'object' ? tabs.find(tab => tab.id === content.sessionId) : undefined
+  const hintTitle = typeof content === 'string' ? content : hintedTab && tabTitle(hintedTab)
+  const hintDetail = hintedTab && t('group.title', { name: workspaceName(hintedTab.workspaceId) })
+  const age = useActivityAge(controller, hintedTab?.id, workspaceText)
+  const hintActivity = age && t('tab.lastActive', { time: age })
+
+  const showHint = (anchor: HTMLElement, content: HintContent, delay: number): void => {
     window.clearTimeout(hintTimer.current)
-    hintTimer.current = window.setTimeout(() => setHint({ text, anchor }), delay)
+    hintTimer.current = window.setTimeout(() => {
+      if (anchor.isConnected && !anchor.closest('[data-reordering]')) setHint({ content, anchor })
+    }, delay)
   }
-  const hideHint = (): void => {
+  const hideHint = useCallback(() => {
     window.clearTimeout(hintTimer.current)
     setHint(null)
-  }
-  useEffect(() => () => window.clearTimeout(hintTimer.current), [])
+  }, [])
+  useEffect(() => {
+    const dismissOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') hideHint()
+    }
+    window.addEventListener('keydown', dismissOnEscape)
+    window.addEventListener('blur', hideHint)
+    window.addEventListener('resize', hideHint)
+    return () => {
+      window.clearTimeout(hintTimer.current)
+      window.removeEventListener('keydown', dismissOnEscape)
+      window.removeEventListener('blur', hideHint)
+      window.removeEventListener('resize', hideHint)
+    }
+  }, [hideHint])
 
-  function hintProps(text: string): DOMAttributes<HTMLButtonElement> {
+  function hintProps(content: HintContent): DOMAttributes<HTMLButtonElement> {
     return {
       onPointerEnter(event) {
-        if (event.pointerType === 'mouse') showHint(event.currentTarget, text, 500)
+        if (event.pointerType === 'mouse' && !event.buttons) showHint(event.currentTarget, content, 500)
       },
       onFocus(event) {
-        if (event.currentTarget.matches(':focus-visible')) showHint(event.currentTarget, text, 0)
+        if (event.currentTarget.matches(':focus-visible')) showHint(event.currentTarget, content, 0)
       },
       onPointerLeave: hideHint,
       onPointerDown: hideHint,
@@ -245,18 +304,20 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
   // Centered below its anchor and kept 12px inside the viewport, like the host tooltip.
   useLayoutEffect(() => {
     const node = hintNode.current
-    if (!node || !hint) return
+    if (!hint) return
     if (!hint.anchor.isConnected) {
       setHint(null)
       return
     }
+    if (!node) return
     const anchor = hint.anchor.getBoundingClientRect()
     const margin = 12
     const width = node.offsetWidth
     const left = Math.max(margin, Math.min(anchor.left + (anchor.width - width) / 2, window.innerWidth - margin - width))
     node.style.left = `${Math.round(left)}px`
-    node.style.top = `${Math.round(anchor.bottom + 8)}px`
-  }, [hint])
+    const gap = typeof hint.content === 'string' ? 8 : 4
+    node.style.top = `${Math.round(anchor.bottom + gap)}px`
+  }, [hint, hintTitle, hintDetail, hintActivity, attachment, collapsedWorkspaceIds, tabs])
 
   const releaseWidth = (): void => {
     widthAtClose.current = null
@@ -323,8 +384,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     if (!list) return
     const measure = () => {
       markOverflow(list)
-      window.clearTimeout(hintTimer.current)
-      setHint(null)
+      hideHint()
     }
     const wheel = (event: WheelEvent) => {
       if (list.hasAttribute('data-reordering')) return
@@ -342,7 +402,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
       list.removeEventListener('scroll', measure)
       list.removeEventListener('wheel', wheel)
     }
-  }, [mount])
+  }, [mount, hideHint])
 
   useLayoutEffect(() => {
     if (scroller.current) markOverflow(scroller.current)
@@ -633,7 +693,6 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
   const visibleIndices = new Map(visibleTabs.map((tab, index) => [tab.id, index]))
   const focusable = (focusedId !== null && visibleIndices.has(focusedId) ? focusedId : null)
     ?? activeId ?? visibleTabs[0]?.id
-  const workspacesById = new Map(workspaces.map(workspace => [workspace.id, workspace]))
   const menuActions = menu ? tabMenuActions(menu.tabId) : []
   const menuItems: MenuItem[] | null = menuActions.length
     ? menuActions.map(({ id, label, disabled }) => ({ id, label, ...(disabled && { disabled }) }))
@@ -659,7 +718,8 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     const index = visibleIndices.get(tab.id)
     if (index === undefined) return null
     const active = activeId === tab.id
-    const title = tab.title.trim() || t('tab.untitled')
+    const title = tabTitle(tab)
+    const details = tab.panel ? undefined : hintProps({ sessionId: tab.id })
     const accessibleTitle = tab.panel ? title : `${title} · ${name}`
     const closeLabel = `${t('tab.close')} · ${accessibleTitle}`
     const reloading = refreshing.has(tab.id)
@@ -688,9 +748,12 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
           className={css.tab} type="button" role="tab" aria-selected={active}
           data-dsh-tab-bar="tab" data-session-id={tab.panel ? undefined : tab.id} data-panel-id={tab.panel?.id}
           tabIndex={tab.id === focusable ? 0 : -1} title={tab.panel ? title : undefined} aria-label={label}
+          aria-description={tab.id === hintedTab?.id ? hintActivity : undefined}
           aria-posinset={index + 1} aria-setsize={visibleTabs.length}
           aria-keyshortcuts="Delete Control+ArrowLeft Control+ArrowRight Control+Shift+PageUp Control+Shift+PageDown"
-          onPointerDown={event => startDrag(event, tab)} onFocus={() => setFocusedId(tab.id)}
+          {...details}
+          onPointerDown={event => { hideHint(); startDrag(event, tab) }}
+          onFocus={event => { setFocusedId(tab.id); details?.onFocus?.(event) }}
           onClick={() => open(tab.id)} onKeyDown={e => navigate(e, index)}
         >
           {tab.panel ? <NavigationIcon title={title} active={active} /> : tab.pendingInteraction ? (
@@ -751,9 +814,9 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
         }}
       >
         {Array.from(groups, ([workspaceId, members]) => {
-          if (!workspaceId) return <Fragment key={workspaceId}>{members.map(tab => renderTab(tab, t('workspace.ungrouped')))}</Fragment>
+          const name = workspaceName(workspaceId)
+          if (!workspaceId) return <Fragment key={workspaceId}>{members.map(tab => renderTab(tab, name))}</Fragment>
           const workspace = workspacesById.get(workspaceId)
-          const name = workspace?.name ?? workspaceId
           const groupStyle = workspaceStyle(workspaceId)
           return <Fragment key={workspaceId}>
             <div className={css.groupControls} style={groupStyle} role="presentation" data-workspace-id={workspaceId}>
@@ -806,8 +869,12 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
       </svg>}
     />
   )}
-  {hint && createPortal(
-    <span ref={hintNode} className={css.hint} aria-hidden="true" data-dsh-tab-bar="tooltip">{hint.text}</span>,
+  {hintTitle && createPortal(
+    <div ref={hintNode} className={hintedTab ? `${css.hint} ${css.tabHint}` : css.hint} aria-hidden="true" data-dsh-tab-bar="tooltip">
+      <div>{hintTitle}</div>
+      <HintRow icon="workspace" text={hintDetail} />
+      <HintRow icon="activity" text={hintActivity} />
+    </div>,
     document.body,
   )}
   {menuItems && createPortal(

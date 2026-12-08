@@ -14,5 +14,6 @@ export interface TabStripProps extends Pick<PropsRuntime<'shell.overlay'>, 'useP
     updates: PluginUpdateStore;
     navigation: NavigationTabs;
     t: Translate<TabKey>;
+    workspaceText: Translate;
 }
-export declare function TabStrip({ controller, menu, installer, updates, navigation, t, usePanelInfo, useContextMenu }: TabStripProps): import("react").JSX.Element | null;
+export declare function TabStrip({ controller, menu, installer, updates, navigation, t, workspaceText, usePanelInfo, useContextMenu }: TabStripProps): import("react").JSX.Element | null;

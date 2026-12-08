@@ -877,6 +877,8 @@ test('reports running changes on an existing background tab and keeps its positi
   await flush()
   h.row('a', { running: true, updatedAt: 10 })
   await flush()
+  assert.equal(c.getSessionUpdatedAt('a'), 10)
+  assert.equal(c.getSessionUpdatedAt('missing'), undefined)
   h.row('a', { running: false })
   await flush()
 

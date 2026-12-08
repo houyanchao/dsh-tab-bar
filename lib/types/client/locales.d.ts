@@ -12,6 +12,7 @@ export declare const zh: {
     readonly 'menu.closeRight': "关闭右侧所有标签";
     readonly 'menu.closeRightInGroup': "关闭右侧同组标签";
     readonly 'tab.untitled': "新会话页";
+    readonly 'tab.lastActive': "最近活动：{time}";
     readonly 'tab.running': "进行中";
     readonly 'tab.waitingAnswer': "等待回答";
     readonly 'tab.waitingApproval': "等待审批";

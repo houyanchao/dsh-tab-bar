@@ -48,6 +48,7 @@ export interface TabController {
     getSnapshot(): TabSnapshot;
     subscribeWorkspaceSessions(notify: () => void): () => void;
     getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[];
+    getSessionUpdatedAt(id: string): number | undefined;
     observePanel(id: string | null): void;
     /** A newly forked session opens immediately after its source tab, if still open. */
     open(id: string, forkedFrom?: string): void;
