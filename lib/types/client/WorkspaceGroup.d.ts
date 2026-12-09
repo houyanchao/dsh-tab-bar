@@ -1,4 +1,4 @@
-import { type Dispatch, type HTMLAttributes, type SetStateAction } from 'react';
+import { type Dispatch, type HTMLAttributes, type MouseEvent, type SetStateAction } from 'react';
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots';
 import type { SessionTab, TabController } from './controller.ts';
 import type { TabKey } from './locales.ts';
@@ -26,7 +26,7 @@ interface WorkspaceGroupProps {
     t: Translate<TabKey>;
     previewOpen: boolean;
     setPreviewOpen: Dispatch<SetStateAction<string | null>>;
-    onToggle: () => void;
+    onToggle: (event: MouseEvent<HTMLButtonElement>) => void;
     onOpen: (id: string) => void;
     onCreate: (workspaceId: string) => Promise<void>;
 }

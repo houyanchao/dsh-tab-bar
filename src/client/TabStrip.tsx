@@ -10,6 +10,7 @@ import { NavigationIcon, type NavigationTab, type NavigationTabs } from './navig
 import type { TimelineInstaller } from './timelineInstaller.ts'
 import { npmPluginUrl, type PluginUpdateStore } from './updates.ts'
 import { TabSurface } from './TabSurface.tsx'
+import { FadingLabel } from './FadingLabel.tsx'
 import { WorkspaceGroup, type WorkspaceContextMenu } from './WorkspaceGroup.tsx'
 import { animateTabLanding, sidebarWorkspaceDrop, startTabPointerDrag } from './tabDrag.ts'
 import type { TabMenuAction, TabMenuBridge } from './tabMenu.ts'
@@ -62,6 +63,12 @@ function revealTab(list: HTMLElement, item: HTMLElement): void {
   const right = area.right - parseFloat(padding.paddingRight)
   if (tab.left < left) list.scrollLeft += tab.left - left
   else if (tab.right > right) list.scrollLeft += tab.right - right
+}
+
+function tabWidthSample(list: HTMLElement): HTMLElement | null {
+  // A panel can shrink further than a session. Its width provides the shared
+  // flex basis while each session still respects its own minimum.
+  return list.querySelector<HTMLElement>('[data-tab-panel]') ?? list.querySelector<HTMLElement>('[data-tab-workspace]')
 }
 
 function markOverflow(list: HTMLElement): void {
@@ -208,13 +215,16 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     id: panelId(panel), title: panel.title, running: false, workspaceId: '', panel,
   }))
   const collapsed = new Set(collapsedWorkspaceIds)
-  const visibleTabs: StripTab[] = [...tabs.filter(tab => tab.id === sessionId || !collapsed.has(tab.workspaceId)), ...displayedPanels]
+  const visibleTabs: StripTab[] = [...tabs.filter(tab => tab.id === activeId || !collapsed.has(tab.workspaceId)), ...displayedPanels]
   const scroller = useRef<HTMLDivElement>(null)
   const createButton = useRef<HTMLButtonElement>(null)
   const rightActions = useRef<HTMLDivElement>(null)
   const tabButtons = useRef(new Map<string, HTMLButtonElement>())
   // An empty string means the add button. Session ids are always nonempty.
   const pendingFocus = useRef<string | null>(null)
+  const expandingGroup = useRef<{ button: HTMLButtonElement, left: number } | null>(null)
+  const [heldGroupWidth, setHeldGroupWidth] = useState<string | null>(null)
+  const widthAnimation = useRef<Animation | null>(null)
   const widthAtClose = useRef<{ mount: number, actions: number } | null>(null)
   const stopDrag = useRef<(() => void) | undefined>(undefined)
   const workspaceLanding = useRef<WorkspaceLanding | null>(null)
@@ -319,9 +329,41 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     node.style.top = `${Math.round(anchor.bottom + gap)}px`
   }, [hint, hintTitle, hintDetail, hintActivity, attachment, collapsedWorkspaceIds, tabs])
 
-  const releaseWidth = (): void => {
+  const releaseCloseWidth = useCallback((): void => {
     widthAtClose.current = null
     scroller.current?.style.removeProperty('--tabs-close-width')
+  }, [])
+
+  const stopWidthAnimation = useCallback(() => {
+    const animation = widthAnimation.current
+    if (!animation) return
+    widthAnimation.current = null
+    animation.onfinish = null
+    animation.cancel()
+    const list = scroller.current
+    if (list) {
+      list.removeAttribute('data-resizing')
+      markOverflow(list)
+    }
+  }, [])
+
+  useLayoutEffect(() => stopWidthAnimation, [mount, activeId, visibleTabs.length, collapsedWorkspaceIds, stopWidthAnimation])
+
+  function toggleGroup(workspaceId: string, event: MouseEvent<HTMLButtonElement>): void {
+    const list = scroller.current
+    if (list && isMouseClick(event)) {
+      if (collapsed.has(workspaceId)) {
+        const button = event.currentTarget
+        expandingGroup.current = { button, left: button.getBoundingClientRect().left }
+      }
+      if (heldGroupWidth === null) {
+        // With only group headers visible, auto uses the responsive tab width.
+        const item = tabWidthSample(list)
+        setHeldGroupWidth(item ? getComputedStyle(item).width : 'auto')
+      }
+    }
+    releaseCloseWidth()
+    controller.toggleGroup(workspaceId)
   }
 
   useEffect(() => {
@@ -354,7 +396,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     let frame = 0
     const reveal = (): void => {
       const width = widthAtClose.current
-      if (width && (width.mount !== mount.clientWidth || width.actions !== actions.offsetWidth)) releaseWidth()
+      if (width && (width.mount !== mount.clientWidth || width.actions !== actions.offsetWidth)) releaseCloseWidth()
       if (list.hasAttribute('data-reordering')) {
         // Drag cleanup can run in another ResizeObserver callback for this same resize.
         cancelAnimationFrame(frame)
@@ -369,7 +411,19 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
       markOverflow(list)
     }
     reveal()
-    const observer = new ResizeObserver(reveal)
+    let availableWidth = mount.clientWidth - actions.offsetWidth
+    const observer = new ResizeObserver(() => {
+      // Expanding a group can grow the list without changing the viewport.
+      // Scrolling to the old active tab here would pull the group out of view.
+      const nextWidth = mount.clientWidth - actions.offsetWidth
+      if (nextWidth === availableWidth) {
+        markOverflow(list)
+        return
+      }
+      availableWidth = nextWidth
+      stopWidthAnimation()
+      reveal()
+    })
     observer.observe(list)
     observer.observe(mount)
     observer.observe(actions)
@@ -377,11 +431,67 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
       cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [activeId, mount, attachment])
+  }, [activeId, mount, attachment, releaseCloseWidth, stopWidthAnimation])
 
   useEffect(() => {
     const list = scroller.current
-    if (!list) return
+    const bar = strip.current
+    if (!list || !bar) {
+      setHeldGroupWidth(null)
+      return
+    }
+    let groupResizeTimer: number | undefined
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)')
+    const cancelGroupResize = () => {
+      window.clearTimeout(groupResizeTimer)
+      groupResizeTimer = undefined
+    }
+    const releaseGroupWidth = () => {
+      groupResizeTimer = undefined
+      const item = tabWidthSample(list)
+      if (!item || reducedMotion.matches || list.hasAttribute('data-reordering')) {
+        setHeldGroupWidth(null)
+        return
+      }
+      // Measure the real flex result before painting, then interpolate the shared
+      // tab width. Interpolating flex-shrink itself snaps when many tabs are open.
+      const from = getComputedStyle(item).width
+      const scrollLeft = list.scrollLeft
+      list.style.removeProperty('--tabs-group-flex')
+      const to = getComputedStyle(item).width
+      if (from !== to) {
+        const property = '--dsh-tab-bar-release-width'
+        list.setAttribute('data-resizing', '')
+        const animation = list.animate([{ [property]: from }, { [property]: to }], {
+          duration: 220, easing: 'cubic-bezier(.3, 0, .2, 1)', fill: 'both',
+        })
+        widthAnimation.current = animation
+        animation.onfinish = stopWidthAnimation
+        // Measuring the narrower layout can temporarily clamp the scroll position.
+        list.scrollLeft = scrollLeft
+      }
+      // Anchored previews must measure the animated layout, not the sampled end width.
+      setHeldGroupWidth(null)
+    }
+    const leaveBar = () => {
+      if (!list.hasAttribute('data-reordering')) releaseCloseWidth()
+      if (groupResizeTimer !== undefined || !list.style.getPropertyValue('--tabs-group-flex')) return
+      groupResizeTimer = window.setTimeout(releaseGroupWidth, 300)
+    }
+    // Native pointerleave follows the physical bar, including when the pointer
+    // moves into a workspace preview that React portals outside the bar.
+    const leave = (event: PointerEvent) => { if (event.pointerType === 'mouse') leaveBar() }
+    const enter = (event: PointerEvent) => {
+      if (event.pointerType !== 'mouse') return
+      cancelGroupResize()
+      if (!widthAnimation.current) return
+      const item = tabWidthSample(list)
+      if (item) {
+        const width = getComputedStyle(item).width
+        flushSync(() => setHeldGroupWidth(width))
+      }
+      stopWidthAnimation()
+    }
     const measure = () => {
       markOverflow(list)
       hideHint()
@@ -398,14 +508,31 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     }
     list.addEventListener('scroll', measure, { passive: true })
     list.addEventListener('wheel', wheel, { passive: false })
+    bar.addEventListener('pointerleave', leave)
+    bar.addEventListener('pointerenter', enter)
+    reducedMotion.addEventListener('change', stopWidthAnimation)
+    window.addEventListener('blur', releaseCloseWidth)
     return () => {
+      cancelGroupResize()
       list.removeEventListener('scroll', measure)
       list.removeEventListener('wheel', wheel)
+      bar.removeEventListener('pointerleave', leave)
+      bar.removeEventListener('pointerenter', enter)
+      reducedMotion.removeEventListener('change', stopWidthAnimation)
+      window.removeEventListener('blur', releaseCloseWidth)
     }
-  }, [mount, hideHint])
+  }, [mount, hideHint, releaseCloseWidth, stopWidthAnimation])
 
   useLayoutEffect(() => {
-    if (scroller.current) markOverflow(scroller.current)
+    const list = scroller.current
+    const anchor = expandingGroup.current
+    expandingGroup.current = null
+    if (list) {
+      if (anchor && list.contains(anchor.button)) {
+        list.scrollLeft += anchor.button.getBoundingClientRect().left - anchor.left
+      }
+      markOverflow(list)
+    }
     if (pendingFocus.current === null || !mount) return
     // The host can replace the main panel when the active tab changes. The portal
     // seat is reattached by its MutationObserver before the next paint.
@@ -418,7 +545,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
       if (id && scroller.current && button?.parentElement) revealTab(scroller.current, button.parentElement)
     })
     return () => cancelAnimationFrame(frame)
-  }, [tabs, panelTabs, activeId, collapsedWorkspaceIds, mount, attachment])
+  }, [tabs, panelTabs, activeId, collapsedWorkspaceIds, heldGroupWidth, mount, attachment])
 
   useLayoutEffect(() => {
     const pending = workspaceLanding.current
@@ -493,10 +620,11 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     // Keep the next close button beneath a stationary pointer until it leaves
     // the strip. Flex would otherwise expand the survivors after each close.
     if (mouse && next && next.workspaceId === tab.workspaceId && Boolean(next.panel) === Boolean(tab.panel) && item && mount && scroller.current) {
-      scroller.current.style.setProperty('--tabs-close-width', item.getBoundingClientRect().width + 'px')
+      const sample = tabWidthSample(scroller.current) ?? item
+      scroller.current.style.setProperty('--tabs-close-width', getComputedStyle(sample).width)
       widthAtClose.current = { mount: mount.clientWidth, actions: rightActions.current?.offsetWidth ?? 0 }
     } else {
-      releaseWidth()
+      releaseCloseWidth()
     }
     // Closing a background tab must leave the caret in the draft being edited.
     const restoreFocus = item?.contains(document.activeElement) || visibleTabs.length === 1
@@ -517,7 +645,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
         if (restoreFocus) pendingFocus.current = activePanel ? activeId : controller.getSnapshot().activeId ?? ''
       }
     } catch {
-      releaseWidth()
+      releaseCloseWidth()
       pendingFocus.current = null
       setError('error.close')
     }
@@ -554,7 +682,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
   }
 
   const closeToRight = (id: string, sameGroup: boolean): void => {
-    releaseWidth()
+    releaseCloseWidth()
     setError(null)
     try { controller.closeToRight(id, sameGroup) } catch { setError('error.close') }
   }
@@ -584,7 +712,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
 
   const create = async (workspaceId?: string): Promise<void> => {
     hideHint()
-    releaseWidth()
+    releaseCloseWidth()
     setError(null)
     try { await controller.create(workspaceId) } catch { setError('error.create') }
   }
@@ -639,7 +767,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
     workspaceAnimations.current = []
     const panel = tab.panel
     stopDrag.current = startTabPointerDrag(event.nativeEvent, list, item, {
-      onStart: releaseWidth,
+      onStart: releaseCloseWidth,
       workspaceAt: !panel && controller.canMoveBlank(tab.id) ? (x, y, railItem) => {
         const hit = railItem ?? document.elementFromPoint(x, y)
         const group = hit?.closest<HTMLElement>('[data-workspace-id], [data-tab-workspace]')
@@ -770,7 +898,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
           )}
           <span className={css.tabCaption}>
             {(state === 'done' || state === 'failed') && <StateDot className={css.unread} state={state === 'failed' ? 'error' : 'done'} size={8} />}
-            <span className={css.title}>{title}</span>
+            {tab.panel ? <span className={css.title}>{title}</span> : <FadingLabel className={css.title}>{title}</FadingLabel>}
           </span>
         </button>
         {showRefresh && (
@@ -802,12 +930,10 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
   return <>{createPortal(
     <div ref={strip} className={css.strip} data-dsh-tab-bar="strip" data-window-drag=""
       style={tabs[0]?.workspaceId ? workspaceStyle(tabs[0].workspaceId) : undefined}
-      onPointerLeave={event => {
-        if (event.pointerType === 'mouse' && !scroller.current?.hasAttribute('data-reordering')) releaseWidth()
-      }}
-      onKeyDownCapture={releaseWidth}
+      onKeyDownCapture={releaseCloseWidth}
     >
       <div ref={scroller} className={css.list} role="tablist" aria-label={t('tabs.label')}
+        style={heldGroupWidth !== null ? { '--tabs-group-flex': `0 0 ${heldGroupWidth}` } as CSSProperties : undefined}
         onBlur={event => {
           // Coming back into the strip lands on the selected tab again.
           if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setFocusedId(null)
@@ -825,7 +951,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & { snapshot: TabSnapshot
                 collapsed={collapsed.has(workspaceId)} activeId={activePanel ? null : sessionId}
                 previewOpen={previewWorkspaceId === workspaceId} setPreviewOpen={setPreviewWorkspaceId}
                 controller={controller} t={t} onOpen={open} onCreate={create}
-                onToggle={() => { releaseWidth(); controller.toggleGroup(workspaceId) }} />
+                onToggle={event => toggleGroup(workspaceId, event)} />
             </div>
             {members.map(tab => renderTab(tab, name, groupStyle))}
           </Fragment>

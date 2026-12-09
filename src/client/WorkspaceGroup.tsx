@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type HTMLAttributes, type KeyboardEvent, type SetStateAction } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type HTMLAttributes, type KeyboardEvent, type MouseEvent, type SetStateAction } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -6,6 +6,7 @@ import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionTab, TabController } from './controller.ts'
 import type { TabKey } from './locales.ts'
 import { resolveWorkspaceIcons } from './workspaceIcons.ts'
+import { FadingLabel } from './FadingLabel.tsx'
 import tabs from './tabs.module.css'
 import css from './workspaceGroup.module.css'
 
@@ -37,7 +38,7 @@ interface WorkspaceGroupProps {
   t: Translate<TabKey>
   previewOpen: boolean
   setPreviewOpen: Dispatch<SetStateAction<string | null>>
-  onToggle: () => void
+  onToggle: (event: MouseEvent<HTMLButtonElement>) => void
   onOpen: (id: string) => void
   onCreate: (workspaceId: string) => Promise<void>
 }
@@ -205,6 +206,9 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
     observer.observe(anchor.current)
     const rail = anchor.current.closest('[role="tablist"]')
     if (rail) observer.observe(rail)
+    // The heading can move horizontally as the tabs ahead of it change width.
+    const tab = rail?.querySelector('[data-tab-workspace], [data-tab-panel]')
+    if (tab) observer.observe(tab)
     const handleScroll = (event: Event) => {
       if (!(event.target instanceof Node && panel.current?.contains(event.target))) place()
     }
@@ -305,8 +309,8 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
         }
       }}
       onPointerLeave={leave} onPointerDown={dismiss}
-      onClick={() => { dismiss(); onToggle() }}>
-      <span className={tabs.groupName}>{name}</span>
+      onClick={event => { dismiss(); onToggle(event) }}>
+      <FadingLabel className={tabs.groupName}>{name}</FadingLabel>
       {collapsed && <span className={tabs.groupCount} data-group-count="">{count}</span>}
     </button>
     {previewOpen && createPortal(
