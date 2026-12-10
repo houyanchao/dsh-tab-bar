@@ -19,10 +19,10 @@ export interface NavigationTabs {
   readonly cachedPanelIds: ReadonlySet<string>
   getSnapshot(): readonly NavigationTab[]
   subscribe(listener: () => void): () => void
+  panel(id: MainPanelId | null): NavigationTab | undefined
   observe(id: MainPanelId | null): void
-  select(id: MainPanelId | null): void
   move(id: MainPanelId, target: MainPanelId): void
-  remove(id: MainPanelId): void
+  remove(id: MainPanelId, keepIfSelected?: boolean): void
 }
 
 function readOpenPanels(): string[] {
@@ -37,6 +37,7 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
   let openPanels = readOpenPanels()
   const cachedPanelIds = new Set(openPanels)
   let observed: MainPanelId | null = null
+  const sidebarPanels = new Map<string, NavigationTab>()
   let snapshot: readonly NavigationTab[] = []
   const listeners = new Set<() => void>()
 
@@ -47,7 +48,7 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
 
   function sync(): void {
     const mainKeys = new Set(ctx.slots.entriesOfSlot('main').map(entry => entry.options.key))
-    const sidebarPanels = new Map<string, NavigationTab>()
+    sidebarPanels.clear()
     for (const { options } of ctx.slots.entriesOfSlot(panelSlot)) {
       if (options.id && mainKeys.has(options.id)) {
         sidebarPanels.set(options.id, { id: options.id as MainPanelId, title: resolveSlotLabel(options.label) || options.id })
@@ -69,6 +70,7 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
   return {
     cachedPanelIds,
     getSnapshot: () => snapshot,
+    panel: id => id === null ? undefined : sidebarPanels.get(id),
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -78,7 +80,6 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
       observed = id
       sync()
     },
-    select(id) { ctx.layout.selectPanel(id) },
     move(id, target) {
       const order = snapshot.map(tab => tab.id)
       const from = order.indexOf(id)
@@ -92,7 +93,8 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
       save(openPanels.map(open => visible.has(open) ? order[index++]! : open))
       sync()
     },
-    remove(id) {
+    remove(id, keepIfSelected = false) {
+      if (keepIfSelected && observed === id) return
       if (observed === id) observed = null
       save(openPanels.filter(open => open !== id))
       sync()

@@ -5,6 +5,7 @@ export const EMPTY_PANEL_ID = 'dsh-tab-bar-empty'
 const STORAGE_KEY = 'dsh-tab-bar.window.v1'
 const PANEL_RESTORE_WAIT_MS = 500
 const PANEL_CATALOG_WAIT_LIMIT_MS = 3000
+const CREATION_LOADING_DELAY_MS = 200
 
 export interface WorkspaceSession {
   readonly id: string
@@ -38,11 +39,23 @@ export interface TabWorkspace {
 }
 
 export interface TabSnapshot {
+  /** Target of the pending creation shown in the strip. An empty string means ungrouped. */
+  readonly creatingWorkspace: string | null
+  /** The creation that still owns navigation to the new conversation. */
+  readonly foregroundCreation: number | null
+  /** The foreground creation exceeded the loading-page delay and is still opening. */
+  readonly showCreationLoadingPage: boolean
+  /** The displayed placeholder belongs to the foreground request, before its real ID exists. */
+  readonly isCreatingTabSelected: boolean
   /** Cached sessions waiting for the first grouped display. */
   readonly restoringTabIds: ReadonlySet<string> | null
   readonly restoringPanelIds: ReadonlySet<string> | null
   readonly tabs: readonly SessionTab[]
   readonly activeId: string | null
+  /** The session requested from the tab strip before the host switches pages. */
+  readonly pendingSelectionId?: string
+  /** Keep the strip mounted until the host accepts a close of its final tab. */
+  readonly closingLastTab?: true
   readonly refreshableId: string | null
   readonly workspaces: readonly TabWorkspace[]
   /** Each open group's place among the groups of the strip, left to right. */
@@ -57,18 +70,23 @@ export interface TabController {
   getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[]
   getSessionUpdatedAt(id: string): number | undefined
   observePanel(id: string | null): void
+  beginPanelNavigation(): AbortSignal
+  selectPanel(id: string | null): void
   /** A newly forked session opens immediately after its source tab, if still open. */
   open(id: string, forkedFrom?: string): void
+  openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>
   canRefresh(id: string): boolean
   refresh(id: string): Promise<void>
   close(id: string): void
+  closeAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>
   /** Close every tab after `id` in strip order, or only those in its own group. */
   closeToRight(id: string, sameGroup: boolean): void
+  closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>
   move(id: string, toIndex: number): void
   canMoveBlank(id: string, workspaceId?: string): boolean
   moveBlank(id: string, workspaceId: string, beforeLanding?: (targetId: string) => void, beforeId?: string | null): Promise<void>
   toggleGroup(workspaceId: string): void
-  create(workspaceId?: string): Promise<void>
+  create(workspaceId?: string, afterPaint?: () => Promise<void>): Promise<void>
   /** Follow the host's shared read state instead of the window's own record. */
   followStatus(source: SessionStatusSource): () => void
   followPendingInteractions(source: PendingInteractionSource): () => void
@@ -293,6 +311,11 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   let statusSource: SessionStatusSource | undefined
   let pendingSource: PendingInteractionSource | undefined
   let hostActive: string | null = null
+  let awaitingSelection: { id: string, previous: Set<string | null>, signal: AbortSignal, creation?: number } | undefined
+  // A newer navigation owns the host now. Do not restore the tab it is leaving
+  // while that session still appears behind a global panel or an in-flight creation.
+  let closedOnDeparture: { id: string, neighbor: string | null } | undefined
+  let panelNavigation: AbortSignal | undefined
   // A refresh can report the same selected tab again after its workspace loads.
   let previousGroupSelection = empty ? null : recent[0] ?? null
   let observedPanel: string | null | undefined = empty ? EMPTY_PANEL_ID : undefined
@@ -301,7 +324,8 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   let queued = false
   // Place each returned ID in click order even when overlapping host calls finish out of order.
   let nextCreation = 0
-  let pendingCreations = 0
+  const pendingCreations = new Map<number, string>()
+  let foreground: { order: number, showLoadingPage: boolean, unsubscribe: () => void } | undefined
   const creationOrder = new Map<string, number>()
   let stored: string | undefined
   const listeners = new Set<() => void>()
@@ -319,9 +343,59 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   let awaitingPanels = navigation?.cachedPanelIds.size ? navigation : undefined
   let panelTimer: ReturnType<typeof setTimeout> | undefined
   let snapshot: TabSnapshot = {
+    creatingWorkspace: null, foregroundCreation: null, showCreationLoadingPage: false, isCreatingTabSelected: false,
     restoringTabIds: ids.length || awaitingPanels ? new Set(ids) : null, tabs: [], activeId: null, refreshableId: null,
     restoringPanelIds: awaitingPanels?.cachedPanelIds ?? null,
     workspaces: choices, workspaceColorSlots, collapsedWorkspaceIds,
+  }
+
+  // Host reconciliation continues against snapshot while the strip displays the user's pending edits.
+  let displayed = snapshot
+  type TabEdits = {
+    closed: Set<string>, backgroundClosed: Set<string>, target?: string | null, openPage: boolean, revision: number,
+    unsubscribe?: () => void,
+  }
+  let edits: TabEdits | undefined
+
+  function creationProjection() {
+    const foregroundCreation = foreground?.order ?? null
+    const selectedWorkspace = foregroundCreation === null ? undefined : pendingCreations.get(foregroundCreation)
+    return {
+      creatingWorkspace: selectedWorkspace ?? pendingCreations.values().next().value ?? null,
+      foregroundCreation,
+      showCreationLoadingPage: foreground?.showLoadingPage ?? false,
+      isCreatingTabSelected: selectedWorkspace !== undefined,
+    }
+  }
+
+  function publishCreation(): void {
+    snapshot = { ...snapshot, ...creationProjection() }
+    publish()
+  }
+
+  function publish(): void {
+    let next = snapshot
+    if (edits && (edits.closed.size || edits.target !== undefined)) {
+      const { closed, target, openPage } = edits
+      const activeId = target === undefined ? snapshot.activeId : target
+      let tabs = closed.size ? snapshot.tabs.filter(tab => !closed.has(tab.id)) : snapshot.tabs
+      if (openPage && target && !tabs.some(tab => tab.id === target)) {
+        // The workspace history can select a saved session that has no tab yet.
+        const list = sessions.list.getSnapshot()
+        const row = list.byId[target]
+        if (row) tabs = [...tabs, { id: target, title: sessionTitle(row), workspaceId: ownerOf(target, list), running: !!row.running }]
+      }
+      next = {
+        ...snapshot, activeId: activeId && !closed.has(activeId) ? activeId : null,
+        tabs,
+        refreshableId: target !== undefined && target !== snapshot.activeId ? null : snapshot.refreshableId,
+        ...(openPage && target && { pendingSelectionId: target }),
+        ...(!tabs.length && snapshot.tabs.length > 0 && { closingLastTab: true }),
+      }
+    }
+    if (next === displayed) return
+    displayed = next
+    for (const notify of listeners) notify()
   }
 
   function indexWorkspaces(items: readonly Workspace[]): void {
@@ -470,9 +544,26 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         pendingOwners.delete(id)
       }
     }
-    const current = currentSession(list, hostActive)
-    hostActive = current
+    hostActive = currentSession(list, hostActive)
+    let current = hostActive
+    if (awaitingSelection) {
+      const { id, previous, signal } = awaitingSelection
+      if (!signal.aborted && current !== id && previous.has(current) && list.byId[id] && !archived.has(id)) current = id
+      else {
+        if (foreground && foreground.order === awaitingSelection.creation) {
+          foreground.unsubscribe()
+          foreground = undefined
+        }
+        awaitingSelection = undefined
+      }
+    }
     const panel = activePanel()
+    if (closedOnDeparture) {
+      if (current === closedOnDeparture.id && (panel != null || foreground || (panelNavigation && !panelNavigation.aborted))) {
+        const { neighbor } = closedOnDeparture
+        current = neighbor && openIds.has(neighbor) ? neighbor : null
+      } else closedOnDeparture = undefined
+    }
     if (empty && current && panel === null && !restoreSelection) empty = false
     const selected = !empty && current && list.byId[current] && !archived.has(current) ? current : null
 
@@ -585,14 +676,18 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         && previous.pendingInteraction === tab.pendingInteraction && previous.subagentRunning === tab.subagentRunning
     })
     catalogRevision++
-    if (!sameTabs || snapshot.restoringTabIds !== restoringTabIds || snapshot.restoringPanelIds !== restoringPanelIds
+    const creation = creationProjection()
+    if (!sameTabs || snapshot.creatingWorkspace !== creation.creatingWorkspace || snapshot.foregroundCreation !== creation.foregroundCreation
+      || snapshot.showCreationLoadingPage !== creation.showCreationLoadingPage || snapshot.isCreatingTabSelected !== creation.isCreatingTabSelected
+      || snapshot.restoringTabIds !== restoringTabIds || snapshot.restoringPanelIds !== restoringPanelIds
       || snapshot.activeId !== activeId || snapshot.refreshableId !== refreshableId || snapshot.workspaces !== choices
       || snapshot.collapsedWorkspaceIds !== collapsedWorkspaceIds || snapshot.workspaceColorSlots !== workspaceColorSlots) {
       snapshot = {
+        ...creation,
         restoringTabIds, restoringPanelIds, tabs: sameTabs ? snapshot.tabs : tabs, activeId, refreshableId, workspaces: choices,
         collapsedWorkspaceIds, workspaceColorSlots,
       }
-      for (const notify of listeners) notify()
+      publish()
     }
     for (const notify of workspaceSessionListeners) notify()
   }
@@ -695,20 +790,23 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     return attempt
   }
 
+  function neighborAfterClose(state: TabSnapshot, index: number, owner = state.tabs[index]!.workspaceId): string | null {
+    const { tabs, restoringTabIds } = state
+    const ordered = index < 0 ? tabs : [...tabs.slice(index + 1), ...tabs.slice(0, index).reverse()]
+    const neighbors = ordered.filter(tab => !restoringTabIds?.has(tab.id))
+    const neighbor = neighbors.find(tab => tab.workspaceId === owner)
+      ?? neighbors.find(tab => !collapsedWorkspaceIds.includes(tab.workspaceId))
+      ?? neighbors[0]
+    return neighbor?.id ?? null
+  }
+
   function close(id: string): void {
     if (disposed) return
     sync()
-    const { tabs, restoringTabIds } = snapshot
-    const index = tabs.findIndex(tab => tab.id === id)
+    const index = snapshot.tabs.findIndex(tab => tab.id === id)
     if (index < 0) return
-    if (id === snapshot.activeId || tabs.length === 1) {
-      const owner = tabs[index]!.workspaceId
-      const neighbors = [...tabs.slice(index + 1), ...tabs.slice(0, index).reverse()]
-        .filter(tab => !restoringTabIds?.has(tab.id))
-      const neighbor = neighbors.find(tab => tab.workspaceId === owner)
-        ?? neighbors.find(tab => !collapsedWorkspaceIds.includes(tab.workspaceId))
-        ?? neighbors[0]
-      const target = neighbor?.id ?? null
+    if (id === snapshot.activeId || snapshot.tabs.length === 1) {
+      const target = neighborAfterClose(snapshot, index)
       previousGroupSelection = target
       navigate(target, true)
     }
@@ -716,17 +814,142 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     sync()
   }
 
+  function selectAfterPaint(change: TabEdits, target: string | null, openPage: boolean): void {
+    change.unsubscribe?.()
+    const previous = awaitingSelection?.signal.aborted ? undefined : awaitingSelection
+    const signal = layout.beginNavigation()
+    if (previous) previous.signal = signal
+    change.target = target
+    change.openPage = openPage
+    const interrupted = () => {
+      change.target = undefined
+      change.openPage = false
+      publish()
+    }
+    signal.addEventListener('abort', interrupted, { once: true })
+    change.unsubscribe = () => signal.removeEventListener('abort', interrupted)
+  }
+
+  function navigateEditedSession(target: string | null, keepPage: boolean): void {
+    const current = currentSession(sessions.list.getSnapshot(), hostActive)
+    const previous = new Set(awaitingSelection?.previous)
+    previous.add(current)
+    previous.add(null)
+    if (awaitingSelection) previous.add(awaitingSelection.id)
+    const previousGroup = previousGroupSelection
+    if (keepPage) previousGroupSelection = target
+    try {
+      navigate(target, keepPage)
+    } catch (error) {
+      previousGroupSelection = previousGroup
+      throw error
+    }
+    // The host can still publish its old selection after accepting this navigation.
+    if (target !== null && currentSession(sessions.list.getSnapshot(), current) !== target) {
+      awaitingSelection = { id: target, previous, signal: layout.beginNavigation() }
+    } else awaitingSelection = undefined
+  }
+
+  // While a new page owns navigation, the host can still be displaying a session
+  // the user closed. If its replacement is also closed, advance the fallback again.
+  function departureAfterClose(closed?: ReadonlySet<string>): typeof closedOnDeparture {
+    const list = sessions.list.getSnapshot()
+    const current = currentSession(list, hostActive)
+    const departure = closedOnDeparture?.id === current ? closedOnDeparture : undefined
+    if (!current || (!departure && !closed?.has(current))) return
+    const anchor = departure ? departure.neighbor : current
+    const archived = new Set(workspaces.list.getSnapshot().archivedSessionIds)
+    const available = (id: string) => id !== current && !closed?.has(id) && !archived.has(id)
+      && (list.phase !== 'ready' || list.byId[id] !== undefined)
+    if (anchor && available(anchor) && ids.includes(anchor)) return departure
+    const tabs = snapshot.tabs.filter(tab => tab.id === anchor || available(tab.id))
+    const index = tabs.findIndex(tab => tab.id === anchor)
+    const owner = tabs[index]?.workspaceId ?? ownerOf(current, list)
+    return { id: current, neighbor: neighborAfterClose({ ...snapshot, tabs }, index, owner) }
+  }
+
+  function currentEdits(): TabEdits {
+    return edits ??= { closed: new Set(), backgroundClosed: new Set(), openPage: false, revision: 0 }
+  }
+
+  async function applyAfterPaint(change: TabEdits, afterPaint: () => Promise<void>): Promise<void> {
+    const revision = ++change.revision
+    publish()
+    try {
+      await afterPaint()
+      if (disposed || edits !== change || change.revision !== revision) return
+      change.unsubscribe?.()
+      const { target, openPage } = change
+      if (target !== undefined) navigateEditedSession(target, !openPage)
+      else closedOnDeparture = departureAfterClose(change.closed)
+      ids = ids.filter(id => !change.closed.has(id))
+    } catch (error) {
+      if (!disposed && edits === change && change.revision === revision) {
+        // Background closes do not depend on a later attempt to open a different tab.
+        ids = ids.filter(id => !change.backgroundClosed.has(id))
+      }
+      throw error
+    } finally {
+      if (edits === change && change.revision === revision) {
+        change.unsubscribe?.()
+        edits = undefined
+        if (!disposed) {
+          sync()
+          publish()
+        }
+      }
+    }
+  }
+
+  function openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void> {
+    if (disposed) return Promise.resolve()
+    const change = currentEdits()
+    change.closed.delete(id)
+    change.backgroundClosed.delete(id)
+    selectAfterPaint(change, id, true)
+    return applyAfterPaint(change, afterPaint)
+  }
+
+  function closeTabsAfterPaint(closing: Iterable<string>, target: string | null | undefined, afterPaint: () => Promise<void>): Promise<void> {
+    const change = currentEdits()
+    const navigateOnClose = target !== undefined && !displayed.isCreatingTabSelected
+    if (navigateOnClose) selectAfterPaint(change, target, change.openPage)
+    for (const id of closing) {
+      change.closed.add(id)
+      if (!navigateOnClose) change.backgroundClosed.add(id)
+    }
+    return applyAfterPaint(change, afterPaint)
+  }
+
+  function closeAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void> {
+    const index = displayed.tabs.findIndex(tab => tab.id === id)
+    if (disposed || index < 0) return Promise.resolve()
+    const target = displayed.activeId === id || displayed.tabs.length === 1 ? neighborAfterClose(displayed, index) : undefined
+    return closeTabsAfterPaint([id], target, afterPaint)
+  }
+
+  function tabsToRight(state: TabSnapshot, id: string, sameGroup: boolean): Set<string> {
+    const { tabs, restoringTabIds } = state
+    const index = tabs.findIndex(tab => tab.id === id)
+    if (index < 0) return new Set()
+    const owner = tabs[index]!.workspaceId
+    return new Set(tabs.slice(index + 1)
+      .filter(tab => !restoringTabIds?.has(tab.id) && (!sameGroup || tab.workspaceId === owner)).map(tab => tab.id))
+  }
+
+  function closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void> {
+    const closing = tabsToRight(displayed, id, sameGroup)
+    if (disposed || !closing.size) return Promise.resolve()
+    const target = displayed.activeId !== null && closing.has(displayed.activeId) ? id : undefined
+    return closeTabsAfterPaint(closing, target, afterPaint)
+  }
+
   function closeToRight(id: string, sameGroup: boolean): void {
     if (disposed) return
     sync()
-    const { tabs, activeId, restoringTabIds } = snapshot
-    const index = tabs.findIndex(tab => tab.id === id)
-    if (index < 0) return
-    const owner = tabs[index]!.workspaceId
-    const closing = new Set(tabs.slice(index + 1)
-      .filter(tab => !restoringTabIds?.has(tab.id) && (!sameGroup || tab.workspaceId === owner)).map(tab => tab.id))
+    const closing = tabsToRight(snapshot, id, sameGroup)
     if (!closing.size) return
-    if (activeId !== null && closing.has(activeId)) {
+    if (snapshot.activeId !== null && closing.has(snapshot.activeId)) {
       previousGroupSelection = id
       navigate(id, true)
     }
@@ -872,19 +1095,46 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     sync()
   }
 
-  async function create(workspaceId?: string): Promise<void> {
+  async function create(workspaceId?: string, afterPaint?: () => Promise<void>): Promise<void> {
     if (disposed) return
     const list = sessions.list.getSnapshot()
     const work = workspaces.list.getSnapshot()
     if (workspaceId !== undefined && !work.items.some(item => item.workspaceId === workspaceId)) {
       throw new Error('The selected workspace is no longer available.')
     }
-    const target = workspaceId ?? defaultWorkspace(currentSession(list, hostActive), list, work)
+    const current = edits || awaitingSelection ? displayed.activeId : currentSession(list, hostActive)
+    const target = workspaceId ?? defaultWorkspace(current, list, work)
+    foreground?.unsubscribe()
     const navigation = layout.beginNavigation()
     const order = ++nextCreation
-    pendingCreations++
+    pendingCreations.set(order, target ?? '')
+    let loadingTimer: ReturnType<typeof setTimeout> | undefined
+    let foregroundSignal = navigation
+    const unsubscribe = () => {
+      clearTimeout(loadingTimer)
+      foregroundSignal.removeEventListener('abort', interrupted)
+    }
+    const interrupted = () => {
+      if (foreground?.order !== order) return
+      unsubscribe()
+      foreground = undefined
+      publishCreation()
+    }
+    foreground = { order, showLoadingPage: false, unsubscribe }
+    navigation.addEventListener('abort', interrupted, { once: true })
     try {
+      publishCreation()
+      if (afterPaint) await afterPaint()
+      if (disposed) return
+      if (foreground?.order === order) {
+        loadingTimer = setTimeout(() => {
+          if (foreground?.order !== order) return
+          foreground.showLoadingPage = true
+          publishCreation()
+        }, CREATION_LOADING_DELAY_MS)
+      }
       const id = await sessions.create(target ? { workspaceId: target } : {})
+      unsubscribe()
       if (disposed) return
       // Explicit creation can resolve before the workspace membership feed arrives.
       if (target) pendingOwners.set(id, target)
@@ -894,15 +1144,41 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         else ids.splice(after, 0, id)
       }
       creationOrder.set(id, order)
-      if (!navigation.aborted) navigate(id)
-      sync()
+      if (!navigation.aborted) {
+        // Opening the new page aborts our original signal. Some hosts still report the old
+        // main session at this point, so follow their selection confirmation if needed.
+        navigateEditedSession(id, false)
+        if (foreground?.order === order && awaitingSelection?.id === id) {
+          awaitingSelection.creation = order
+          foregroundSignal = awaitingSelection.signal
+          foregroundSignal.addEventListener('abort', interrupted, { once: true })
+        }
+      }
+    } catch (error) {
+      if (!disposed && !navigation.aborted && foreground?.order === order) {
+        const departure = departureAfterClose(edits?.closed)
+        if (departure) {
+          unsubscribe()
+          try {
+            navigateEditedSession(departure.neighbor, true)
+            closedOnDeparture = undefined
+          } catch { /* The host could not switch away. Report the original creation error. */ }
+        }
+      }
+      throw error
     } finally {
-      if (--pendingCreations === 0) creationOrder.clear()
+      if (awaitingSelection?.creation !== order) {
+        unsubscribe()
+        if (foreground?.order === order) foreground = undefined
+      }
+      pendingCreations.delete(order)
+      if (!pendingCreations.size) creationOrder.clear()
+      sync()
     }
   }
 
   return {
-    getSnapshot: () => snapshot,
+    getSnapshot: () => displayed,
     getWorkspaceSessions,
     getSessionUpdatedAt: id => sessions.list.getSnapshot().byId[id]?.updatedAt,
     subscribeWorkspaceSessions(notify) {
@@ -923,7 +1199,20 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       observedPanel = id
       schedule()
     },
-    open, canRefresh, refresh, close, closeToRight, move, canMoveBlank, moveBlank, toggleGroup, create,
+    beginPanelNavigation() {
+      panelNavigation = layout.beginNavigation()
+      return panelNavigation
+    },
+    selectPanel(id) {
+      if (id === null && closedOnDeparture && currentSession(sessions.list.getSnapshot(), hostActive) === closedOnDeparture.id) {
+        // Returning from the panel must not reopen the session closed on the way in.
+        navigateEditedSession(snapshot.activeId, false)
+        closedOnDeparture = undefined
+        sync()
+      } else layout.selectPanel(id)
+    },
+    open, openAfterPaint, canRefresh, refresh, close, closeAfterPaint, closeToRight, closeToRightAfterPaint,
+    move, canMoveBlank, moveBlank, toggleGroup, create,
     followStatus(source) {
       if (disposed) return () => {}
       statusSource = source
@@ -951,6 +1240,15 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     dispose() {
       if (disposed) return
       disposed = true
+      foreground?.unsubscribe()
+      foreground = undefined
+      pendingCreations.clear()
+      if (snapshot.creatingWorkspace !== null || snapshot.foregroundCreation !== null) {
+        snapshot = { ...snapshot, ...creationProjection() }
+        displayed = snapshot
+      }
+      edits?.unsubscribe?.()
+      edits = undefined
       stopPanelWait()
       refreshWatch?.stop()
       refreshWatch = undefined

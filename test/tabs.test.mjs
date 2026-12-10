@@ -488,6 +488,294 @@ test('group colors follow the strip from left to right and count only groups wit
 
 for (const modern of [false, true]) {
   const version = modern ? '0.2' : '0.1'
+  test(version + ' selects and closes immediately, applying only the latest navigation after paint', async () => {
+    const h = host(modern)
+    const c = mount(h)
+    for (const id of ['a', 'b', 'c', 'a']) c.open(id)
+    const opens = []
+    h.ctx.uiWorkspace.openSession = id => { opens.push(id); h.open(id) }
+    const paint = Promise.withResolvers()
+    const first = c.openAfterPaint('b', () => paint.promise)
+    assert.equal(c.getSnapshot().pendingSelectionId, 'b')
+    assert.equal(c.getSnapshot().activeId, 'b')
+    const close = c.closeAfterPaint('b', () => paint.promise)
+    assert.deepEqual(ids(c), ['a', 'c'])
+    assert.equal(c.getSnapshot().activeId, 'c')
+    const last = c.openAfterPaint('a', () => paint.promise)
+    h.row('a', { title: 'host update before paint' })
+    await flush()
+    assert.deepEqual(ids(c), ['a', 'c'])
+    assert.equal(c.getSnapshot().activeId, 'a')
+    assert.deepEqual(opens, [])
+    paint.resolve()
+    await Promise.all([first, close, last])
+    assert.deepEqual(opens, ['a'])
+    assert.deepEqual(ids(c), ['a', 'c'])
+    assert.equal(c.getSnapshot().pendingSelectionId, undefined)
+    c.dispose()
+  })
+
+  test(version + ' rolls an optimistic close back on failure and leaves a newer sidebar selection alone', async () => {
+    const h = host(modern)
+    const c = mount(h)
+    for (const id of ['a', 'b', 'c']) c.open(id)
+    h.ctx.uiWorkspace.openSession = () => { throw new Error('could not navigate') }
+    const close = c.closeAfterPaint('c', () => Promise.resolve())
+    assert.deepEqual(ids(c), ['a', 'b'])
+    assert.equal(c.getSnapshot().activeId, 'b')
+    await assert.rejects(close, /could not navigate/)
+    assert.deepEqual(ids(c), ['a', 'b', 'c'])
+    assert.equal(c.getSnapshot().activeId, 'c')
+    const paint = Promise.withResolvers()
+    const pending = c.openAfterPaint('a', () => paint.promise)
+    h.open('b')
+    await flush()
+    assert.equal(c.getSnapshot().activeId, 'b')
+    assert.equal(c.getSnapshot().pendingSelectionId, undefined)
+    paint.resolve()
+    await pending
+    assert.equal(c.getSnapshot().activeId, 'b')
+    c.dispose()
+  })
+
+  test(version + ' a stale selected-session feed cannot restore a just-closed tab', async () => {
+    const h = host(modern)
+    const c = mount(h)
+    for (const id of ['a', 'b', 'c']) c.open(id)
+    const opens = []
+    h.ctx.uiWorkspace.openSession = id => { opens.push(id); h.ctx.layout.selectPanel(null) }
+    await c.closeAfterPaint('c', () => Promise.resolve())
+    assert.deepEqual(opens, ['b'])
+    h.row('c', { title: 'stale host selection' })
+    await flush()
+    assert.deepEqual(ids(c), ['a', 'b'])
+    assert.equal(c.getSnapshot().activeId, 'b')
+    // A deliberate re-selection of the same old session in the sidebar is authoritative.
+    h.open('c')
+    await flush()
+    assert.deepEqual(ids(c), ['a', 'b', 'c'])
+    assert.equal(c.getSnapshot().activeId, 'c')
+    c.dispose()
+  })
+
+  test(version + ' does not let an older delayed host selection replace a newer tab selection', async () => {
+    const h = host(modern)
+    const c = mount(h)
+    for (const id of ['a', 'b', 'c', 'a']) c.open(id)
+    h.ctx.uiWorkspace.openSession = () => h.ctx.layout.selectPanel(null)
+    await c.openAfterPaint('b', () => Promise.resolve())
+    await c.openAfterPaint('c', () => Promise.resolve())
+    for (const id of ['a', 'b', 'c']) {
+      const list = h.list.getSnapshot()
+      if (modern) {
+        const byId = Object.fromEntries(Object.entries(list.byId).map(([key, row]) =>
+          [key, { ...row, retainedBy: key === id ? { mainView: 1 } : {} }]))
+        h.list.set({ ...list, byId })
+      } else h.list.set({ ...list, current: id })
+      await flush()
+      assert.equal(c.getSnapshot().activeId, 'c')
+    }
+    c.dispose()
+  })
+
+  test(version + ' keeps a group close behind the global page and lets a later creation take focus', async () => {
+    const h = projectWindow(modern)
+    const c = mount(h)
+    for (const id of ['api', 'home', 'chart', 'metrics', 'loose', 'home']) c.open(id)
+    h.ctx.layout.selectPanel('plugins')
+    const paint = Promise.withResolvers()
+    const close = c.closeToRightAfterPaint('api', true, () => paint.promise)
+    assert.deepEqual(ids(c), ['api', 'chart', 'metrics', 'loose'])
+    assert.equal(c.getSnapshot().activeId, 'api')
+    assert.equal(c.getSnapshot().pendingSelectionId, undefined)
+    const original = h.ctx.sessions.create
+    const created = Promise.withResolvers()
+    h.ctx.sessions.create = async options => { await created.promise; return original(options) }
+    const creation = c.create('site')
+    paint.resolve()
+    await close
+    assert.equal(h.panel.getSnapshot().activePanelId, 'plugins')
+    assert.ok(!ids(c).includes('home'))
+    created.resolve()
+    await creation
+    assert.equal(c.getSnapshot().activeId, 'new-1')
+    assert.ok(!ids(c).includes('home'))
+    c.dispose()
+  })
+
+  test(version + ' can roll back a last-tab close after showing an empty strip', async () => {
+    const h = host(modern)
+    const c = mount(h)
+    c.open('a')
+    const paint = Promise.withResolvers()
+    const close = c.closeAfterPaint('a', () => paint.promise)
+    assert.equal(c.getSnapshot().closingLastTab, true)
+    assert.deepEqual(ids(c), [])
+    h.ctx.layout.selectPanel = () => { throw new Error('empty page unavailable') }
+    paint.resolve()
+    await assert.rejects(close, /empty page unavailable/)
+    assert.deepEqual(ids(c), ['a'])
+    assert.equal(c.getSnapshot().activeId, 'a')
+    assert.equal(c.getSnapshot().closingLastTab, undefined)
+    c.dispose()
+  })
+
+  test(version + ' keeps creation selected when closing the previous session or its entire group to the right', async t => {
+    for (const bulk of [false, true]) {
+      const h = host(modern)
+      const c = mount(h)
+      t.after(() => c.dispose())
+      for (const id of ['a', 'b', 'c', 'b']) c.open(id)
+      const rpc = Promise.withResolvers()
+      const creation = c.create(undefined, () => rpc.promise)
+      const request = c.getSnapshot().foregroundCreation
+      if (bulk) await c.closeToRightAfterPaint('a', true, flush)
+      else await c.closeAfterPaint('b', flush)
+      assert.equal(c.getSnapshot().foregroundCreation, request)
+      assert.deepEqual(ids(c), bulk ? ['a'] : ['a', 'c'])
+      rpc.resolve()
+      await creation
+      assert.equal(c.getSnapshot().activeId, 'new-1')
+      assert.deepEqual(ids(c), bulk ? ['a', 'new-1'] : ['a', 'c', 'new-1'])
+    }
+  })
+
+  test(version + ' a failed creation honors closes before and after paint, including a closed fallback', async t => {
+    for (const closeBeforeFailure of [false, true]) {
+      const h = host(modern)
+      const c = mount(h)
+      t.after(() => c.dispose())
+      for (const id of ['a', 'b', 'c', 'b']) c.open(id)
+      const paint = Promise.withResolvers()
+      const rpc = Promise.withResolvers()
+      const closeB = c.closeAfterPaint('b', () => paint.promise)
+      h.ctx.sessions.create = () => rpc.promise
+      const creation = c.create()
+      if (closeBeforeFailure) {
+        paint.resolve()
+        await closeB
+      }
+      const closeC = c.closeAfterPaint('c', () => paint.promise)
+      rpc.reject(new Error('offline'))
+      await assert.rejects(creation, /offline/)
+      paint.resolve()
+      await Promise.all([closeB, closeC])
+      assert.deepEqual(ids(c), ['a'])
+      assert.equal(c.getSnapshot().activeId, 'a')
+      assert.equal(h.panel.getSnapshot().activePanelId, null)
+    }
+  })
+
+  test(version + ' restores the empty page after a creation fails behind the last closed tab and allows retry', async t => {
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    const fail = Promise.withResolvers()
+    const creation = c.create(undefined, () => fail.promise)
+    await c.closeAfterPaint('a', flush)
+    assert.equal(c.getSnapshot().isCreatingTabSelected, true)
+    fail.reject(new Error('offline'))
+    await assert.rejects(creation, /offline/)
+    assert.deepEqual(ids(c), [])
+    assert.equal(h.panel.getSnapshot().activePanelId, EMPTY_PANEL_ID)
+    await c.create()
+    assert.deepEqual(ids(c), ['new-1'])
+    assert.equal(c.getSnapshot().activeId, 'new-1')
+  })
+
+  test(version + ' a failed creation skips a fallback the host archived while the request was pending', async t => {
+    for (const keepA of [true, false]) {
+      const h = host(modern)
+      const c = mount(h)
+      t.after(() => c.dispose())
+      for (const id of ['a', 'b', 'c', 'b']) c.open(id)
+      const fail = Promise.withResolvers()
+      const creation = c.create(undefined, () => fail.promise)
+      await c.closeAfterPaint('b', flush)
+      h.wsList.set({ ...h.wsList.getSnapshot(), archivedSessionIds: keepA ? ['c'] : ['a', 'c'] })
+      await flush()
+      const opened = []
+      h.ctx.uiWorkspace.openSession = id => { opened.push(id); h.open(id) }
+      fail.reject(new Error('offline'))
+      await assert.rejects(creation, /offline/)
+      assert.deepEqual(opened, keepA ? ['a'] : [])
+      assert.deepEqual(ids(c), keepA ? ['a'] : [])
+      assert.equal(c.getSnapshot().activeId, keepA ? 'a' : null)
+      assert.equal(h.panel.getSnapshot().activePanelId, keepA ? null : EMPTY_PANEL_ID)
+    }
+  })
+
+  test(version + ' a failed background creation respects a later sidebar, panel or creation', async t => {
+    for (const next of ['sidebar', 'panel', 'retry']) {
+      const h = host(modern)
+      const c = mount(h)
+      t.after(() => c.dispose())
+      c.open('a')
+      c.open('b')
+      const fail = Promise.withResolvers()
+      const creation = c.create(undefined, () => fail.promise)
+      await c.closeAfterPaint('b', flush)
+      if (next === 'sidebar') h.open('b') // Explicitly reopen the same underlying session.
+      else if (next === 'panel') {
+        c.beginPanelNavigation()
+        c.selectPanel('plugins')
+      } else await c.create()
+      fail.reject(new Error('offline'))
+      await assert.rejects(creation, /offline/)
+      if (next === 'sidebar') assert.equal(c.getSnapshot().activeId, 'b')
+      else if (next === 'panel') {
+        assert.deepEqual(ids(c), ['a'])
+        assert.equal(h.panel.getSnapshot().activePanelId, 'plugins')
+        c.selectPanel(null)
+        assert.equal(c.getSnapshot().activeId, 'a')
+      } else {
+        assert.deepEqual(ids(c), ['a', 'new-1'])
+        assert.equal(c.getSnapshot().activeId, 'new-1')
+      }
+    }
+  })
+
+  test(version + ' a failed newer tab selection does not undo an independent background close', async t => {
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    for (const id of ['a', 'b', 'c', 'a']) c.open(id)
+    const paint = Promise.withResolvers()
+    const close = c.closeAfterPaint('b', () => paint.promise)
+    h.ctx.uiWorkspace.openSession = () => { throw new Error('could not navigate') }
+    const select = c.openAfterPaint('c', () => paint.promise)
+    paint.resolve()
+    await close
+    await assert.rejects(select, /could not navigate/)
+    assert.deepEqual(ids(c), ['a', 'c'])
+    assert.equal(c.getSnapshot().activeId, 'a')
+  })
+
+  test(version + ' keeps the closed session hidden while a newer panel waits for its first paint', async () => {
+    const h = host(modern)
+    const c = mount(h)
+    c.open('a')
+    c.open('b')
+    const paint = Promise.withResolvers()
+    const close = c.closeAfterPaint('b', () => paint.promise)
+    const panel = c.beginPanelNavigation()
+    paint.resolve()
+    await close
+    assert.equal(panel.aborted, false)
+    assert.deepEqual(ids(c), ['a'])
+    c.selectPanel('plugins')
+    await flush()
+    assert.deepEqual(ids(c), ['a'])
+    assert.equal(h.panel.getSnapshot().activePanelId, 'plugins')
+    c.beginPanelNavigation()
+    c.selectPanel(null)
+    assert.equal(h.panel.getSnapshot().activePanelId, null)
+    assert.deepEqual(ids(c), ['a'])
+    assert.equal(c.getSnapshot().activeId, 'a')
+    c.dispose()
+  })
+
   test(version + ' observes navigation, closes a neighbor, and reopens the last tab from the sidebar', async () => {
     const h = host(modern)
     const c = mount(h)
@@ -891,16 +1179,215 @@ test('reports running changes on an existing background tab and keeps its positi
   c.dispose()
 })
 
-test('navigation during creation keeps the newly created session as a background tab', async () => {
+for (const modern of [false, true]) {
+  test((modern ? '0.2' : '0.1') + ' quick creation never shows a loading page during paint or delayed host selection', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    const frames = []
+    c.subscribe(() => frames.push(c.getSnapshot().showCreationLoadingPage))
+    h.ctx.uiWorkspace.openSession = () => h.ctx.layout.selectPanel(null)
+    const paint = Promise.withResolvers()
+    const rpc = Promise.withResolvers()
+    const create = h.ctx.sessions.create
+    let calls = 0
+    h.ctx.sessions.create = async options => { calls++; await rpc.promise; return create(options) }
+    const creation = c.create(undefined, () => paint.promise)
+    t.mock.timers.tick(1000)
+    assert.equal(calls, 0)
+    assert.equal(c.getSnapshot().isCreatingTabSelected, true)
+    paint.resolve()
+    await flush()
+    assert.equal(calls, 1)
+    t.mock.timers.tick(199)
+    rpc.resolve()
+    await creation
+    assert.notEqual(c.getSnapshot().foregroundCreation, null)
+    t.mock.timers.tick(1000)
+    assert.ok(frames.length > 0 && frames.every(visible => visible === false))
+  })
+
+  test((modern ? '0.2' : '0.1') + ' keeps the creation foreground until the host selects the returned ID', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    // Accept the navigation now but hold back the main-view selection feed.
+    h.ctx.uiWorkspace.openSession = () => h.ctx.layout.selectPanel(null)
+    const rpc = Promise.withResolvers()
+    const create = h.ctx.sessions.create
+    h.ctx.sessions.create = async options => { await rpc.promise; return create(options) }
+    const creating = c.create()
+    const request = c.getSnapshot().foregroundCreation
+    assert.equal(c.getSnapshot().isCreatingTabSelected, true)
+    t.mock.timers.tick(199)
+    assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+    t.mock.timers.tick(1)
+    assert.equal(c.getSnapshot().showCreationLoadingPage, true)
+    rpc.resolve()
+    await creating
+    assert.equal(c.getSnapshot().creatingWorkspace, null)
+    assert.equal(c.getSnapshot().activeId, 'new-1')
+    assert.equal(c.getSnapshot().foregroundCreation, request)
+    assert.equal(c.getSnapshot().showCreationLoadingPage, true)
+    assert.equal(c.getSnapshot().isCreatingTabSelected, false)
+    if (modern) {
+      h.row('new-1', { retainedBy: { mainView: 1 } })
+      await flush()
+      assert.equal(c.getSnapshot().foregroundCreation, request)
+      h.row('a', { retainedBy: {} })
+    } else {
+      h.list.set({ ...h.list.getSnapshot(), current: 'new-1' })
+    }
+    await flush()
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+    assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+    assert.equal(c.getSnapshot().activeId, 'new-1')
+  })
+
+  test((modern ? '0.2' : '0.1') + ' a newer creation or sidebar navigation takes over during selection confirmation', async t => {
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    h.ctx.uiWorkspace.openSession = () => h.ctx.layout.selectPanel(null)
+    await c.create()
+    const first = c.getSnapshot().foregroundCreation
+    const paint = Promise.withResolvers()
+    const second = c.create(undefined, () => paint.promise)
+    const request = c.getSnapshot().foregroundCreation
+    assert.notEqual(request, first)
+    paint.resolve()
+    await second
+    assert.equal(c.getSnapshot().creatingWorkspace, null)
+    assert.equal(c.getSnapshot().foregroundCreation, request)
+    h.open('b')
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+    await flush()
+    assert.equal(c.getSnapshot().activeId, 'b')
+    assert.ok(ids(c).includes('new-1') && ids(c).includes('new-2'))
+    await c.create()
+    assert.equal(typeof c.getSnapshot().foregroundCreation, 'number')
+    c.dispose()
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+  })
+
+  test((modern ? '0.2' : '0.1') + ' clears the foreground creation immediately on sidebar, panel, or tab navigation', async t => {
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    const sidebar = c.create()
+    assert.equal(typeof c.getSnapshot().foregroundCreation, 'number')
+    h.open('b')
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+    assert.equal(c.getSnapshot().isCreatingTabSelected, false)
+    assert.equal(c.getSnapshot().creatingWorkspace, 'project')
+    await sidebar
+    assert.equal(c.getSnapshot().activeId, 'b')
+    assert.ok(ids(c).includes('new-1'))
+
+    const panel = c.create()
+    c.beginPanelNavigation()
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+    c.selectPanel('plugins')
+    await panel
+    assert.equal(h.panel.getSnapshot().activePanelId, 'plugins')
+    assert.ok(ids(c).includes('new-2'))
+
+    const next = c.create()
+    const select = c.openAfterPaint('a', () => Promise.resolve())
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+    await Promise.all([next, select])
+    assert.equal(c.getSnapshot().activeId, 'a')
+    assert.ok(ids(c).includes('new-3'))
+  })
+}
+
+test('a replaced creation cannot show or hide the newer request’s loading page', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const h = host(true)
-  h.open('a')
-  const c = createTabController(h.ctx)
-  const action = c.create()
-  h.open('b')
-  await action
-  assert.equal(c.getSnapshot().activeId,'b')
-  assert.ok(ids(c).includes('new-1'))
-  c.dispose()
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  const first = Promise.withResolvers()
+  h.ctx.sessions.create = () => first.promise
+  const older = c.create()
+  t.mock.timers.tick(150)
+  const second = Promise.withResolvers()
+  h.ctx.sessions.create = () => second.promise
+  const newer = c.create()
+  t.mock.timers.tick(199)
+  assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+  t.mock.timers.tick(1)
+  assert.equal(c.getSnapshot().showCreationLoadingPage, true)
+  first.reject(new Error('background failure'))
+  await assert.rejects(older, /background failure/)
+  assert.equal(c.getSnapshot().showCreationLoadingPage, true)
+  second.reject(new Error('foreground failure'))
+  await assert.rejects(newer, /foreground failure/)
+  assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+  t.mock.timers.tick(500)
+  assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+})
+
+test('background and disposed creations cannot display a loading page', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const interrupt of ['before paint', 'during request', 'visible', 'dispose']) {
+    const h = host(true)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    const paint = Promise.withResolvers()
+    const rpc = Promise.withResolvers()
+    const create = h.ctx.sessions.create
+    h.ctx.sessions.create = async options => { await rpc.promise; return create(options) }
+    const pending = c.create(undefined, () => paint.promise)
+    if (interrupt === 'before paint') h.open('b')
+    paint.resolve()
+    await flush()
+    t.mock.timers.tick(interrupt === 'visible' ? 200 : 100)
+    assert.equal(c.getSnapshot().showCreationLoadingPage, interrupt === 'visible')
+    if (interrupt === 'dispose') c.dispose()
+    else if (interrupt !== 'before paint') h.open('b')
+    assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+    t.mock.timers.tick(1000)
+    rpc.resolve()
+    await pending
+    assert.equal(c.getSnapshot().showCreationLoadingPage, false)
+    if (interrupt !== 'dispose') assert.deepEqual(ids(c), ['a', 'b', 'new-1'])
+  }
+})
+
+test('creating publishes the workspace before contacting the host and replaces the placeholder with the real tab', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  const frames = []
+  c.subscribe(() => frames.push(c.getSnapshot()))
+  const paint = Promise.withResolvers()
+  const pending = c.create(undefined, () => paint.promise)
+  assert.equal(frames.at(-1).creatingWorkspace, 'project')
+  const request = c.getSnapshot().foregroundCreation
+  assert.equal(typeof request, 'number')
+  const open = h.ctx.uiWorkspace.openSession
+  h.ctx.uiWorkspace.openSession = id => {
+    open(id)
+    assert.equal(c.getSnapshot().foregroundCreation, request)
+  }
+  assert.deepEqual(ids(c), ['a'])
+  assert.equal(h.createCalls.length, 0)
+  paint.resolve()
+  await pending
+  assert.equal(c.getSnapshot().creatingWorkspace, null)
+  assert.equal(c.getSnapshot().foregroundCreation, null)
+  assert.deepEqual(ids(c), ['a', 'new-1'])
+  assert.ok(frames.every(frame => frame.creatingWorkspace === null || !frame.tabs.some(tab => tab.id === 'new-1')))
+  assert.ok(frames.every(frame => frame.foregroundCreation === request || frame.activeId === 'new-1'))
 })
 
 test('a failed create leaves the current session available and can be retried', async () => {
@@ -910,6 +1397,8 @@ test('a failed create leaves the current session available and can be retried', 
   const create = h.ctx.sessions.create
   h.ctx.sessions.create = async () => { throw new Error('offline') }
   await assert.rejects(c.create(), /offline/)
+  assert.equal(c.getSnapshot().creatingWorkspace, null)
+  assert.equal(c.getSnapshot().foregroundCreation, null)
   assert.equal(c.getSnapshot().activeId, 'a')
   assert.deepEqual(ids(c), ['a'])
   h.ctx.sessions.create = create
@@ -918,12 +1407,76 @@ test('a failed create leaves the current session available and can be retried', 
   c.dispose()
 })
 
+test('a background creation finishing cannot dismiss a newer foreground creation', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  const firstPaint = Promise.withResolvers()
+  const secondPaint = Promise.withResolvers()
+  const first = c.create(undefined, () => firstPaint.promise)
+  const second = c.create(undefined, () => secondPaint.promise)
+  const request = c.getSnapshot().foregroundCreation
+  firstPaint.resolve()
+  await first
+  assert.equal(c.getSnapshot().activeId, 'a')
+  assert.equal(c.getSnapshot().foregroundCreation, request)
+  secondPaint.resolve()
+  await second
+  assert.equal(c.getSnapshot().foregroundCreation, null)
+  assert.equal(c.getSnapshot().activeId, 'new-2')
+})
+
+for (const target of ['first', 'second']) {
+  test('selects only the foreground placeholder with overlapping creations in workspace ' + target, async t => {
+    const h = host(true, ['a', 'b'], [workspace('first', ['a']), workspace('second', ['b'])])
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    h.ctx.uiWorkspace.openSession = () => h.ctx.layout.selectPanel(null)
+    const firstPaint = Promise.withResolvers()
+    const secondPaint = Promise.withResolvers()
+    const first = c.create('first', () => firstPaint.promise)
+    const second = c.create(target, () => secondPaint.promise)
+    const request = c.getSnapshot().foregroundCreation
+    assert.equal(c.getSnapshot().creatingWorkspace, target)
+    assert.equal(c.getSnapshot().isCreatingTabSelected, true)
+    secondPaint.resolve()
+    await second
+    // The host still shows the old content. The real tab now owns selection while
+    // the other request still needs its background placeholder, even in the same workspace.
+    assert.equal(c.getSnapshot().activeId, 'new-1')
+    assert.equal(c.getSnapshot().foregroundCreation, request)
+    assert.equal(c.getSnapshot().creatingWorkspace, 'first')
+    assert.equal(c.getSnapshot().isCreatingTabSelected, false)
+    firstPaint.resolve()
+    await first
+    assert.equal(c.getSnapshot().creatingWorkspace, null)
+    assert.equal(c.getSnapshot().isCreatingTabSelected, false)
+  })
+}
+
+test('keeps an ungrouped creation selected while its workspace ID is the empty string', async t => {
+  const h = host(true, [], [])
+  const c = mount(h)
+  t.after(() => c.dispose())
+  const paint = Promise.withResolvers()
+  const creation = c.create(undefined, () => paint.promise)
+  assert.equal(c.getSnapshot().creatingWorkspace, '')
+  assert.equal(c.getSnapshot().isCreatingTabSelected, true)
+  paint.resolve()
+  await creation
+  assert.equal(c.getSnapshot().creatingWorkspace, null)
+  assert.equal(c.getSnapshot().isCreatingTabSelected, false)
+})
+
 test('disposing during creation leaves the host selection and saved tab list intact', async () => {
   const h = host(true)
   h.open('a')
   const c = mount(h)
   const action = c.create()
   c.dispose()
+  assert.equal(c.getSnapshot().foregroundCreation, null)
   await action
   const current = h.list.getSnapshot().byId.a
   assert.equal(current.retainedBy.mainView, 1)
@@ -1461,12 +2014,17 @@ for (const modern of [false, true]) {
     c.open('chart')
     c.toggleGroup('board')
     const first = c.create()
+    const firstRequest = c.getSnapshot().foregroundCreation
     const second = c.create()
+    assert.equal(typeof firstRequest, 'number')
+    assert.notEqual(c.getSnapshot().foregroundCreation, firstRequest)
     assert.equal(gates.length, 2)
     assert.equal(c.getSnapshot().activeId, 'chart')
     assert.deepEqual(c.getSnapshot().collapsedWorkspaceIds, ['board'])
     gates[1].resolve()
     await second
+    assert.equal(c.getSnapshot().foregroundCreation, null)
+    assert.equal(c.getSnapshot().creatingWorkspace, 'board')
     assert.equal(c.getSnapshot().activeId, 'new-1')
     assert.deepEqual(c.getSnapshot().collapsedWorkspaceIds, [])
     gates[0].resolve()

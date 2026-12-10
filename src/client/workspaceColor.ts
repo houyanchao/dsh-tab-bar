@@ -32,6 +32,22 @@ const paleInk = '#fff'
 // Google Grey 900, the dark ink Chrome uses on light group colors.
 const deepInk = '#202124'
 
+/** Insert a pending first tab in the same workspace order used for real tabs. */
+export function workspaceSlotsDuringCreation(
+  slots: ReadonlyMap<string, number>,
+  workspaceIds: Iterable<string>,
+  creatingWorkspace: string | null,
+): ReadonlyMap<string, number> {
+  if (!creatingWorkspace || slots.has(creatingWorkspace)) return slots
+  // Registered groups come first. Groups awaiting a registry update retain their relative order.
+  const order = new Set([...workspaceIds, ...slots.keys(), creatingWorkspace])
+  const preview = new Map<string, number>()
+  for (const id of order) {
+    if (id === creatingWorkspace || slots.has(id)) preview.set(id, preview.size)
+  }
+  return preview
+}
+
 function pair(index: number): readonly [string, string] {
   const count = tabGroupColors.length
   return tabGroupColors[((index % count) + count) % count]!

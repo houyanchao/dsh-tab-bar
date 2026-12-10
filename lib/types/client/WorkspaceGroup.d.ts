@@ -22,6 +22,7 @@ interface WorkspaceGroupProps {
     openTabs: readonly SessionTab[];
     collapsed: boolean;
     activeId: string | null;
+    creating: boolean;
     controller: TabController;
     t: Translate<TabKey>;
     previewOpen: boolean;
@@ -30,5 +31,5 @@ interface WorkspaceGroupProps {
     onOpen: (id: string) => void;
     onCreate: (workspaceId: string) => Promise<void>;
 }
-export declare function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, controller, t, previewOpen, setPreviewOpen, onToggle, onOpen, onCreate }: WorkspaceGroupProps): import("react").JSX.Element;
+export declare function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, creating, controller, t, previewOpen, setPreviewOpen, onToggle, onOpen, onCreate }: WorkspaceGroupProps): import("react").JSX.Element;
 export {};

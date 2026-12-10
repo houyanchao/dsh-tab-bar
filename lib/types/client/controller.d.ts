@@ -32,11 +32,23 @@ export interface TabWorkspace {
     readonly path: string;
 }
 export interface TabSnapshot {
+    /** Target of the pending creation shown in the strip. An empty string means ungrouped. */
+    readonly creatingWorkspace: string | null;
+    /** The creation that still owns navigation to the new conversation. */
+    readonly foregroundCreation: number | null;
+    /** The foreground creation exceeded the loading-page delay and is still opening. */
+    readonly showCreationLoadingPage: boolean;
+    /** The displayed placeholder belongs to the foreground request, before its real ID exists. */
+    readonly isCreatingTabSelected: boolean;
     /** Cached sessions waiting for the first grouped display. */
     readonly restoringTabIds: ReadonlySet<string> | null;
     readonly restoringPanelIds: ReadonlySet<string> | null;
     readonly tabs: readonly SessionTab[];
     readonly activeId: string | null;
+    /** The session requested from the tab strip before the host switches pages. */
+    readonly pendingSelectionId?: string;
+    /** Keep the strip mounted until the host accepts a close of its final tab. */
+    readonly closingLastTab?: true;
     readonly refreshableId: string | null;
     readonly workspaces: readonly TabWorkspace[];
     /** Each open group's place among the groups of the strip, left to right. */
@@ -50,18 +62,23 @@ export interface TabController {
     getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[];
     getSessionUpdatedAt(id: string): number | undefined;
     observePanel(id: string | null): void;
+    beginPanelNavigation(): AbortSignal;
+    selectPanel(id: string | null): void;
     /** A newly forked session opens immediately after its source tab, if still open. */
     open(id: string, forkedFrom?: string): void;
+    openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>;
     canRefresh(id: string): boolean;
     refresh(id: string): Promise<void>;
     close(id: string): void;
+    closeAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>;
     /** Close every tab after `id` in strip order, or only those in its own group. */
     closeToRight(id: string, sameGroup: boolean): void;
+    closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>;
     move(id: string, toIndex: number): void;
     canMoveBlank(id: string, workspaceId?: string): boolean;
     moveBlank(id: string, workspaceId: string, beforeLanding?: (targetId: string) => void, beforeId?: string | null): Promise<void>;
     toggleGroup(workspaceId: string): void;
-    create(workspaceId?: string): Promise<void>;
+    create(workspaceId?: string, afterPaint?: () => Promise<void>): Promise<void>;
     /** Follow the host's shared read state instead of the window's own record. */
     followStatus(source: SessionStatusSource): () => void;
     followPendingInteractions(source: PendingInteractionSource): () => void;

@@ -1,3 +1,4 @@
+.mount, .creationGuard { --tabs-strip-height: 42px; }
 .mount {
   flex: 0 0 auto;
   container-type: inline-size;
@@ -25,7 +26,6 @@
   --tabs-focus: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, Highlight));
   --tabs-group-wing: 12px;
   --tabs-leading-clearance: max(0px, var(--dsh-frame-leading-clearance, 0px));
-  --tabs-strip-height: 42px;
   --tabs-rail-width: 2px;
   --tabs-gap: 1px;
   position: relative;
@@ -108,7 +108,7 @@
   user-select: none;
 }
 
-.item[data-tab-workspace] { min-width: 100px; }
+.item:is([data-tab-workspace], [data-dsh-tab-bar="creating"]) { min-width: 100px; }
 .item + .item { margin-inline-start: var(--tabs-gap); }
 
 @property --dsh-tab-bar-release-width {
@@ -159,7 +159,7 @@
   pointer-events: none;
 }
 
-.item[data-tab-workspace]:not([data-tab-workspace='']) .surface {
+.item[data-grouped] .surface {
   --tab-wing: var(--tabs-group-wing);
   --tab-foot-height: 12px;
   --tab-outline: var(--group-rail);
@@ -271,7 +271,7 @@
 }
 
 /* Keep the rail at the strip edge regardless of the label's line height. */
-.groupControls::after, .item[data-tab-workspace]:not([data-tab-workspace=''], [data-active]) .tab::after {
+.groupControls::after, .item[data-grouped]:not([data-active]) .tab::after {
   content: '';
   position: absolute;
   height: var(--tabs-rail-width);
@@ -288,21 +288,21 @@
   border-start-start-radius: 0;
   border-end-start-radius: 0;
 }
-.groupControls:has(+ .item[data-tab-workspace]:not([data-tab-workspace='']))::after {
+.groupControls:has(+ .item[data-grouped])::after {
   inset-inline-end: calc(0px - var(--group-gap));
   border-start-end-radius: 0;
   border-end-end-radius: 0;
 }
-.item[data-tab-workspace]:not([data-tab-workspace=''], [data-active]) .tab::after {
+.item[data-grouped]:not([data-active]) .tab::after {
   inset-inline: 0;
   inset-block-end: 0;
 }
 /* Bridge the gap to the previous tab of the group, so the line stays unbroken. */
-.item[data-tab-workspace]:not([data-tab-workspace=''])
-  + .item[data-tab-workspace]:not([data-tab-workspace=''], [data-active]) .tab::after {
+.item[data-grouped]
+  + .item[data-grouped]:not([data-active]) .tab::after {
   inset-inline-start: calc(0px - var(--tabs-gap));
 }
-.item:not(:has(+ .item[data-tab-workspace]:not([data-tab-workspace='']))) .tab::after {
+.item:not(:has(+ .item[data-grouped])) .tab::after {
   border-start-end-radius: var(--tabs-rail-width);
   border-end-end-radius: var(--tabs-rail-width);
 }
@@ -313,8 +313,8 @@
 .groupControls:has(+ .groupControls)::after {
   inset-inline-end: calc(0px - var(--group-gap) - var(--tabs-group-wing));
 }
-.groupControls:has(+ .item:is([data-tab-workspace=''], [data-tab-panel])),
-.item[data-tab-workspace]:not([data-tab-workspace='']):has(+ .item:is([data-tab-workspace=''], [data-tab-panel])) {
+.groupControls:has(+ .item:not([data-grouped])),
+.item[data-grouped]:has(+ .item:not([data-grouped])) {
   margin-inline-end: var(--tabs-group-wing);
 }
 
@@ -333,6 +333,29 @@
 }
 
 .item[data-active] .tab { font-weight: 500; }
+
+/* Keep the old draft visible but inactive until a slow creation needs its own page. */
+:where(:has(> .creationGuard)) { position: relative; }
+:where(:has(> .creationGuard)) > .mount ~ :not(.creationGuard) {
+  interactivity: inert;
+}
+:where(:has(> .creatingPage)) > .mount ~ :not(.creationGuard) { visibility: hidden; }
+.creationGuard {
+  position: absolute;
+  inset: var(--tabs-strip-height) 0 0;
+}
+.creatingPage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--dsw-alias-bg-base, Canvas);
+  color: var(--dsw-alias-label-secondary, GrayText);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+}
+.creatingPage .status { width: 22px; height: 22px; }
+.strip .add[aria-disabled="true"] { cursor: progress; color: var(--tabs-muted); }
 
 .tabCaption {
   display: flex;
@@ -588,6 +611,8 @@
 /* Portalled to the page body, so it reads the host tokens rather than the strip's. */
 .error {
   position: fixed;
+  top: 8px;
+  right: 8px;
   z-index: 1100;
   max-width: min(480px, calc(100vw - 16px));
   box-sizing: border-box;
@@ -718,7 +743,7 @@
 }
 
 @media (hover: none), (pointer: coarse) {
-  .strip { --tabs-strip-height: 48px; }
+  .mount, .creationGuard { --tabs-strip-height: 48px; }
   .strip .groupHeader { --group-face-inset: 6px; min-block-size: 40px; }
   .groupControls, .item { height: 44px; }
   .strip .close { width: 32px; height: 32px; inset-inline-end: 0; }
@@ -742,7 +767,7 @@
 
 @container (max-width: 520px) {
   .item { --tabs-ideal-width: 150px; min-width: 84px; }
-  .item[data-tab-workspace] { min-width: 88px; }
+  .item:is([data-tab-workspace], [data-dsh-tab-bar="creating"]) { min-width: 88px; }
   .groupName { max-inline-size: 6em; }
 }
 

@@ -11,7 +11,7 @@ export declare const zh: {
     readonly 'group.empty': "暂无会话";
     readonly 'menu.closeRight': "关闭右侧所有标签";
     readonly 'menu.closeRightInGroup': "关闭右侧同组标签";
-    readonly 'tab.untitled': "新会话页";
+    readonly 'tab.untitled': "新会话";
     readonly 'tab.lastActive': "最近活动：{time}";
     readonly 'tab.running': "进行中";
     readonly 'tab.waitingAnswer': "等待回答";
@@ -24,6 +24,7 @@ export declare const zh: {
     readonly 'toast.refreshDone': "会话已刷新";
     readonly 'tab.close': "关闭标签页";
     readonly 'tab.create': "新建会话";
+    readonly 'tab.creatingPage': "正在创建会话…";
     readonly 'update.available': "有新版本";
     readonly 'update.details': "有新版本 v{version}，查看更新";
     readonly 'about.open': "关于插件";

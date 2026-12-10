@@ -1,8 +1,24 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { workspaceColor, workspaceInk, workspaceLine } from '../src/client/workspaceColor.ts'
+import { workspaceColor, workspaceInk, workspaceLine, workspaceSlotsDuringCreation } from '../src/client/workspaceColor.ts'
 
 const pairOf = value => /^light-dark\((#[\da-f]{3,6}), (#[\da-f]{3,6})\)$/i.exec(value)?.slice(1)
+
+test('a workspace’s first pending tab takes its final color before the session opens', () => {
+  const empty = new Map()
+  assert.deepEqual([...workspaceSlotsDuringCreation(empty, ['unused', 'first'], 'first')], [['first', 0]])
+
+  const open = new Map([['left', 0], ['right', 1], ['awaiting-registry', 2]])
+  const registered = ['unused', 'left', 'middle', 'right']
+  const preview = workspaceSlotsDuringCreation(open, registered, 'middle')
+  assert.deepEqual([...preview], [['left', 0], ['middle', 1], ['right', 2], ['awaiting-registry', 3]])
+  assert.deepEqual([...workspaceSlotsDuringCreation(open, ['middle', 'right', 'left'], 'middle')],
+    [['middle', 0], ['right', 1], ['left', 2], ['awaiting-registry', 3]])
+  assert.deepEqual([...open], [['left', 0], ['right', 1], ['awaiting-registry', 2]])
+  assert.equal(workspaceSlotsDuringCreation(open, registered, ''), open)
+  assert.equal(workspaceSlotsDuringCreation(open, registered, null), open)
+  assert.equal(workspaceSlotsDuringCreation(open, registered, 'left'), open)
+})
 
 test('groups start with nine Chromium colors in tab bar order and have twenty distinct colors in both themes', () => {
   assert.deepEqual([...Array(9).keys()].map(slot => pairOf(workspaceColor(slot))?.[0]), [

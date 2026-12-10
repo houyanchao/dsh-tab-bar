@@ -34,6 +34,7 @@ interface WorkspaceGroupProps {
   openTabs: readonly SessionTab[]
   collapsed: boolean
   activeId: string | null
+  creating: boolean
   controller: TabController
   t: Translate<TabKey>
   previewOpen: boolean
@@ -146,7 +147,7 @@ Pick<WorkspaceGroupProps, 'controller' | 'workspaceId' | 'openTabs' | 'activeId'
   </div>
 }
 
-export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, controller, t, previewOpen,
+export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, creating, controller, t, previewOpen,
   setPreviewOpen, onToggle, onOpen, onCreate }: WorkspaceGroupProps) {
   const count = openTabs.length
   const anchor = useRef<HTMLButtonElement>(null)
@@ -155,7 +156,6 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
   const enterWithKeyboard = useRef(false)
   const panelId = useId()
   const titleId = panelId + '-title'
-  const [creating, setCreating] = useState(false)
   const returnFocus = useCallback(() => anchor.current, [])
 
   const dismiss = useCallback(() => {
@@ -273,11 +273,10 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
     }
   }
 
-  async function create() {
+  function create() {
     if (creating) return
     dismissFromPanel()
-    setCreating(true)
-    try { await onCreate(workspaceId) } finally { setCreating(false) }
+    void onCreate(workspaceId)
   }
 
   const action = collapsed ? t('group.expand', { name, count: String(count) }) : t('group.collapse', { name })
@@ -323,7 +322,7 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
         </svg>
         <WorkspaceMenu controller={controller} workspaceId={workspaceId} openTabs={openTabs} activeId={activeId} t={t}
           title={t('group.title', { name })} titleId={titleId}
-          creating={creating} onCreate={() => { void create() }} onClose={dismiss} returnFocus={returnFocus}
+          creating={creating} onCreate={create} onClose={dismiss} returnFocus={returnFocus}
           onOpen={id => { dismissFromPanel(); onOpen(id) }} />
       </div>,
       document.body,
