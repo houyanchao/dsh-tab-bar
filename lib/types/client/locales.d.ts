@@ -32,11 +32,12 @@ export declare const zh: {
     readonly 'about.description': "像浏览器一样，每个会话一个标签，高效切换。";
     readonly 'about.close': "关闭介绍";
     readonly 'about.github': "GitHub 开源";
+    readonly 'about.feedback': "反馈";
     readonly 'about.star': "给个Star🌟";
     readonly 'about.authorPlugins': "作者的其他插件";
     readonly 'about.pluginGuide': "安装说明";
     readonly 'about.pluginActionLabel': "{name} · {action}";
-    readonly 'about.pluginInstall': "安装";
+    readonly 'about.pluginInstall': "一键安装";
     readonly 'about.pluginInstalled': "已安装";
     readonly 'about.pluginInstalling': "安装中…";
     readonly 'about.pluginChecking': "检测中…";
