@@ -19,6 +19,7 @@ export interface NavigationTabs {
   readonly cachedPanelIds: ReadonlySet<string>
   getSnapshot(): readonly NavigationTab[]
   subscribe(listener: () => void): () => void
+  pruneMissing?(): void
   panel(id: MainPanelId | null): NavigationTab | undefined
   observe(id: MainPanelId | null): void
   move(id: MainPanelId, target: MainPanelId): void
@@ -27,15 +28,16 @@ export interface NavigationTabs {
 
 function readOpenPanels(): string[] {
   try {
-    const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null')
+    const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? 'null')
     if (Array.isArray(saved)) return [...new Set(saved.filter((id): id is string => typeof id === 'string' && id !== ''))]
-  } catch { /* Window storage is optional. */ }
+  } catch { /* Local storage is optional. */ }
   return []
 }
 
 export function createNavigationTabs(ctx: Context): NavigationTabs {
   let openPanels = readOpenPanels()
-  const cachedPanelIds = new Set(openPanels)
+  let cachedPanelIds = new Set(openPanels)
+  const missing = new Set<string>()
   let observed: MainPanelId | null = null
   const sidebarPanels = new Map<string, NavigationTab>()
   let snapshot: readonly NavigationTab[] = []
@@ -43,7 +45,9 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
 
   function save(ids: string[]): void {
     openPanels = ids
-    try { sessionStorage.setItem(storageKey, JSON.stringify(ids)) } catch { /* Keep the in-memory tabs. */ }
+    const stored = ids.filter(id => !missing.has(id))
+    cachedPanelIds = new Set(stored)
+    try { localStorage.setItem(storageKey, JSON.stringify(stored)) } catch { /* Keep the in-memory tabs. */ }
   }
 
   function sync(): void {
@@ -54,7 +58,11 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
         sidebarPanels.set(options.id, { id: options.id as MainPanelId, title: resolveSlotLabel(options.label) || options.id })
       }
     }
+    // Keep late registrations in their original slots for this run, even after pruning the disk cache.
+    const previousMissing = missing.size
+    for (const id of missing) if (sidebarPanels.has(id)) missing.delete(id)
     if (observed && sidebarPanels.has(observed) && !openPanels.includes(observed)) save([...openPanels, observed])
+    else if (missing.size !== previousMissing) save(openPanels)
 
     const next = openPanels.flatMap(id => sidebarPanels.get(id) ?? [])
     if (snapshot.length === next.length && snapshot.every((tab, index) => tab.id === next[index].id && tab.title === next[index].title)) return
@@ -68,7 +76,11 @@ export function createNavigationTabs(ctx: Context): NavigationTabs {
   sync()
 
   return {
-    cachedPanelIds,
+    get cachedPanelIds() { return cachedPanelIds },
+    pruneMissing() {
+      for (const id of openPanels) if (!sidebarPanels.has(id)) missing.add(id)
+      if (missing.size) save(openPanels)
+    },
     getSnapshot: () => snapshot,
     panel: id => id === null ? undefined : sidebarPanels.get(id),
     subscribe(listener) {

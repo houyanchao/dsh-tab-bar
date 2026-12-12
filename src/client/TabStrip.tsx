@@ -291,9 +291,10 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     return () => { mounted.current = false }
   }, [])
   const hostTab = activePanel ? (panelTabs.includes(activePanel) ? panelId(activePanel) : null) : sessionId
+  const pendingTab = snapshot.pendingPanelId ? 'panel:' + snapshot.pendingPanelId : snapshot.pendingSelectionId
   const activeId = pendingPanel && !pendingPanel.signal.aborted
     ? (pendingPanel.id === null ? sessionId : 'panel:' + pendingPanel.id)
-    : snapshot.pendingSelectionId ?? hostTab
+    : pendingTab ?? hostTab
   const selectedTabId = isCreatingTabSelected ? null : activeId
   const displayedPanels: StripTab[] = panelTabs.filter(panel => panel.id !== closedBehindCreation && !closingPanels.includes(panel.id)).map(panel => ({
     id: panelId(panel), title: panel.title, running: false, workspaceId: '', panel,
@@ -663,7 +664,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
         // A subsequent sidebar selection can reopen the page that was being closed.
         const current = controller.getSnapshot()
         const newerPanel = panelNavigation.current !== signal && panelNavigation.current?.aborted === false
-        const newerTabRequest = newerPanel || current.pendingSelectionId !== undefined || current.foregroundCreation !== null
+        const newerTabRequest = newerPanel || current.pendingPanelId !== undefined || current.pendingSelectionId !== undefined || current.foregroundCreation !== null
         navigation.remove(closingId, interrupted && !newerTabRequest)
       }
     } finally {
@@ -676,7 +677,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     if (activePanel?.id === closedBehindCreation) {
       // The host still uses this panel underneath the new tab. Let the user’s
       // latest selection finish before closing its host page.
-      if (snapshot.foregroundCreation !== null || snapshot.pendingSelectionId !== undefined || (pendingPanel && !pendingPanel.signal.aborted)) return
+      if (snapshot.foregroundCreation !== null || snapshot.pendingSelectionId !== undefined || snapshot.pendingPanelId !== undefined || (pendingPanel && !pendingPanel.signal.aborted)) return
       if (creatingWorkspace !== null) {
         // The sidebar selected this same panel while creation continued in the background.
         setClosedBehindCreation(null)
@@ -694,7 +695,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     }
     navigation.remove(closedBehindCreation)
     setClosedBehindCreation(null)
-  }, [closedBehindCreation, activePanel, snapshot.foregroundCreation, snapshot.pendingSelectionId, pendingPanel, creatingWorkspace, panelTabs, conversationPanel, controller, navigation])
+  }, [closedBehindCreation, activePanel, snapshot.foregroundCreation, snapshot.pendingSelectionId, snapshot.pendingPanelId, pendingPanel, creatingWorkspace, panelTabs, conversationPanel, controller, navigation])
 
   const open = async (id: string): Promise<void> => {
     setError(null)
@@ -774,11 +775,12 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           navigation.remove(tab.panel.id)
         }
       } else {
-        const closed = controller.closeAfterPaint(id, afterPaint)
+        const selectedPanel = displayedPanels.find(panel => panel.id === selectedTabId)
+        const remainingPanel = selectedPanel ?? displayedPanels[0]
+        const closed = controller.closeAfterPaint(id, afterPaint, remainingPanel?.panel?.id ?? null)
         if (restoreFocus) {
           const current = controller.getSnapshot()
-          const keepPanel = activeId && displayedPanels.some(panel => panel.id === activeId)
-          pendingFocus.current = keepPanel ? activeId : current.activeId ?? ''
+          pendingFocus.current = current.pendingPanelId ? 'panel:' + current.pendingPanelId : selectedPanel?.id ?? current.activeId ?? ''
         }
         await closed
       }

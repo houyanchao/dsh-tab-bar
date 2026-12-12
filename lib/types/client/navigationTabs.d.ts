@@ -8,6 +8,7 @@ export interface NavigationTabs {
     readonly cachedPanelIds: ReadonlySet<string>;
     getSnapshot(): readonly NavigationTab[];
     subscribe(listener: () => void): () => void;
+    pruneMissing?(): void;
     panel(id: MainPanelId | null): NavigationTab | undefined;
     observe(id: MainPanelId | null): void;
     move(id: MainPanelId, target: MainPanelId): void;

@@ -47,6 +47,8 @@ export interface TabSnapshot {
     readonly activeId: string | null;
     /** The session requested from the tab strip before the host switches pages. */
     readonly pendingSelectionId?: string;
+    /** Destination after closing the last conversation. Null means the empty page. */
+    readonly pendingPanelId?: string | null;
     /** Keep the strip mounted until the host accepts a close of its final tab. */
     readonly closingLastTab?: true;
     readonly refreshableId: string | null;
@@ -70,7 +72,7 @@ export interface TabController {
     canRefresh(id: string): boolean;
     refresh(id: string): Promise<void>;
     close(id: string): void;
-    closeAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>;
+    closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>;
     /** Close every tab after `id` in strip order, or only those in its own group. */
     closeToRight(id: string, sameGroup: boolean): void;
     closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>;
@@ -79,7 +81,7 @@ export interface TabController {
     moveBlank(id: string, workspaceId: string, beforeLanding?: (targetId: string) => void, beforeId?: string | null): Promise<void>;
     toggleGroup(workspaceId: string): void;
     create(workspaceId?: string, afterPaint?: () => Promise<void>): Promise<void>;
-    /** Follow the host's shared read state instead of the window's own record. */
+    /** Follow the host's shared read state instead of the locally saved record. */
     followStatus(source: SessionStatusSource): () => void;
     followPendingInteractions(source: PendingInteractionSource): () => void;
     dispose(): void;
@@ -88,5 +90,5 @@ interface Observable<T> {
     getSnapshot(): T;
     subscribe(notify: () => void): () => void;
 }
-export declare function createTabController(ctx: Context, navigation?: Pick<NavigationTabs, 'cachedPanelIds' | 'getSnapshot' | 'subscribe'>): TabController;
+export declare function createTabController(ctx: Context, navigation?: Pick<NavigationTabs, 'cachedPanelIds' | 'getSnapshot' | 'subscribe' | 'pruneMissing'>): TabController;
 export {};

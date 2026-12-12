@@ -45,7 +45,7 @@ interface InstallOptions {
 }
 interface PluginRemote {
   pluginManager: {
-    listBundles(): Promise<Reply<Bundle[]>>
+    listBundles(options?: { names: string[] }): Promise<Reply<Bundle[]>>
     inspect(spec: string, options: { registry: string }): Promise<Reply<Inspection>>
     installBundle(spec: string, options: InstallOptions): Promise<Reply<ChangeResult>>
     waitForInstall(requestId: string): Promise<Reply<ChangeResult | null>>
@@ -56,6 +56,16 @@ interface PluginRemote {
 function rpcValue<T>(reply: Reply<T>): T {
   if (!reply.ok) throw new Error(reply.error.message)
   return reply.value
+}
+
+async function listTimelineBundles(manager: PluginRemote['pluginManager']): Promise<Reply<Bundle[]>> {
+  try {
+    return await manager.listBundles({ names: [TIMELINE_PACKAGE] })
+  } catch (error) {
+    // DSH 0.3 requires an options argument. Older gateways reject it before sending the RPC.
+    if (!(error instanceof Error) || error.message !== 'client api: pluginManager/listBundles expected 0 argument(s), got 1') throw error
+    return manager.listBundles()
+  }
 }
 
 // Uses the same inspection and install flow as dsh-use-chatgpt, for one package.
@@ -76,7 +86,7 @@ export function createTimelineInstaller(ctx: Context): TimelineInstaller {
     const current = ++revision
     if (state.inventory === 'failed') update({ inventory: 'loading' })
     try {
-      const bundles = rpcValue(await connection.manager.listBundles())
+      const bundles = rpcValue(await listTimelineBundles(connection.manager))
       if (current !== revision) return
       const installed = bundles.some(bundle => bundle.name === TIMELINE_PACKAGE
         && (bundle.installed || bundle.availability === 'profile' || bundle.availability === 'installation'))

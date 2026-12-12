@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { unrun } from 'unrun'
 import { createTabController, EMPTY_PANEL_ID } from '../src/client/controller.ts'
+
+const { module: { createNavigationTabs } } = await unrun({
+  path: new URL('../src/client/navigationTabs.tsx', import.meta.url),
+  inputOptions: { moduleTypes: { '.css': 'empty' } },
+})
 
 function store(initial) {
   let value = initial
@@ -21,7 +27,7 @@ function workspace(id, sessionIds = []) {
 // acquired first, then the previous main lease is released, then the panel opens.
 function host(modern, initial = ['a', 'b', 'c'], items = [workspace('project', initial)]) {
   const data = new Map()
-  Object.defineProperty(globalThis, 'sessionStorage', {
+  Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: { getItem: key => data.get(key) ?? null, setItem: (key, v) => data.set(key, v) },
   })
@@ -39,7 +45,7 @@ function host(modern, initial = ['a', 'b', 'c'], items = [workspace('project', i
     list.set({ ...state, byId: { ...state.byId, [id]: { ...state.byId[id], ...patch } } })
   }
   function selectPanel(id) { nav.abort(); panel.set({ activePanelId: id }) }
-  function open(id) {
+  function open(id, reveal = true) {
     if (!list.getSnapshot().byId[id]) throw new Error('unknown session')
     if (modern) {
       row(id, { retainedBy: { mainView: id === current ? 2 : 1 } })
@@ -48,7 +54,7 @@ function host(modern, initial = ['a', 'b', 'c'], items = [workspace('project', i
       list.set({ ...list.getSnapshot(), current: id })
     }
     current = id
-    selectPanel(null)
+    if (reveal) selectPanel(null)
   }
   const sessions = {
     list,
@@ -74,7 +80,12 @@ function host(modern, initial = ['a', 'b', 'c'], items = [workspace('project', i
   return {
     ctx: {
       sessions,
-      layout: { selectPanel, beginNavigation() { nav.abort(); nav = new AbortController(); return nav.signal }, ...(modern ? { panelInfo: panel } : {}) },
+      layout: {
+        selectPanel,
+        get navigation() { return nav },
+        beginNavigation() { nav.abort(); nav = new AbortController(); return nav.signal },
+        ...(modern ? { panelInfo: panel } : {}),
+      },
       workspaces: { list: wsList },
       uiWorkspace: { openSession: open },
     },
@@ -603,6 +614,235 @@ for (const modern of [false, true]) {
     c.dispose()
   })
 
+  test(version + ' closing the last session selects the first remaining navigation tab', async t => {
+    const h = host(modern)
+    const navigation = cachedNavigation()
+    navigation.set([{ id: 'market', title: 'Marketplace' }, { id: 'settings', title: 'Settings' }])
+    const c = mount(h, navigation)
+    t.after(() => c.dispose())
+    c.open('a')
+    c.open('b')
+    await c.closeAfterPaint('b', flush)
+    assert.equal(c.getSnapshot().activeId, 'a')
+    const paint = Promise.withResolvers()
+    const close = c.closeAfterPaint('a', () => paint.promise)
+    assert.deepEqual(ids(c), [])
+    assert.equal(c.getSnapshot().pendingPanelId, 'market')
+    assert.equal(h.panel.getSnapshot().activePanelId, null)
+    const transitions = []
+    h.panel.subscribe(() => transitions.push(h.panel.getSnapshot().activePanelId))
+    paint.resolve()
+    await close
+    assert.deepEqual(transitions, ['market'])
+    assert.equal(c.getSnapshot().pendingPanelId, undefined)
+    assert.deepEqual(ids(c), [])
+    c.dispose()
+    const reloaded = mount(h, navigation)
+    t.after(() => reloaded.dispose())
+    assert.equal(h.panel.getSnapshot().activePanelId, 'market')
+    assert.deepEqual(ids(reloaded), [])
+    reloaded.open('b')
+    assert.equal(reloaded.getSnapshot().activeId, 'b')
+    assert.equal(h.panel.getSnapshot().activePanelId, null)
+  })
+
+  test(version + ' closing the last background session keeps the selected navigation tab', async t => {
+    const h = host(modern)
+    const navigation = cachedNavigation()
+    navigation.set([{ id: 'market', title: 'Marketplace' }, { id: 'settings', title: 'Settings' }])
+    const c = mount(h, navigation)
+    t.after(() => c.dispose())
+    c.open('a')
+    h.ctx.layout.selectPanel('settings')
+    await c.closeAfterPaint('a', flush, 'settings')
+    assert.equal(h.panel.getSnapshot().activePanelId, 'settings')
+    assert.deepEqual(ids(c), [])
+  })
+
+  test(version + ' a newer sidebar selection wins over the last-session panel fallback', async t => {
+    const h = host(modern)
+    const navigation = cachedNavigation()
+    navigation.set([{ id: 'market', title: 'Marketplace' }])
+    const c = mount(h, navigation)
+    t.after(() => c.dispose())
+    c.open('a')
+    const paint = Promise.withResolvers()
+    const close = c.closeAfterPaint('a', () => paint.promise)
+    h.open('b')
+    assert.equal(c.getSnapshot().pendingPanelId, undefined)
+    paint.resolve()
+    await close
+    assert.deepEqual(ids(c), ['b'])
+    assert.equal(h.panel.getSnapshot().activePanelId, null)
+  })
+
+  test(version + ' a panel interrupting a close does not bring the closed session back on restart', async t => {
+    for (const other of [false, true]) {
+      const h = host(modern)
+      const c = mount(h)
+      if (other) c.open('b')
+      c.open('a')
+      const paint = Promise.withResolvers()
+      const closing = c.closeAfterPaint('a', () => paint.promise)
+      h.ctx.layout.selectPanel('settings')
+      paint.resolve()
+      await closing
+      assert.equal(h.panel.getSnapshot().activePanelId, 'settings')
+      assert.deepEqual(ids(c), other ? ['b'] : [])
+      c.dispose()
+
+      const next = host(modern)
+      for (const [key, value] of h.data) next.data.set(key, value)
+      next.open('a') // The host kept the old selection behind the panel.
+      const navigation = cachedNavigation('settings')
+      navigation.set([{ id: 'settings', title: 'Settings' }])
+      const restored = mount(next, navigation)
+      t.after(() => restored.dispose())
+      assert.deepEqual(ids(restored), other ? ['b'] : [])
+      assert.equal(restored.getSnapshot().activeId, other ? 'b' : null)
+      if (!other) assert.equal(next.panel.getSnapshot().activePanelId, 'settings')
+      next.open('a') // Explicitly reopening the same session must still work.
+      await flush()
+      assert.equal(restored.getSnapshot().activeId, 'a')
+    }
+  })
+
+  test(version + ' waits for the initial selection before rejecting a stale closed session', async t => {
+    for (const selection of ['a', 'c']) {
+      const h = host(modern)
+      h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['b'], closedSessionId: 'a' }))
+      const open = t.mock.method(h.ctx.uiWorkspace, 'openSession')
+      const c = mount(h)
+      t.after(() => c.dispose())
+      assert.equal(open.mock.callCount(), 0)
+      // During startup DSH can publish a main session without navigating.
+      h.open(selection, false)
+      await flush()
+      assert.deepEqual(ids(c), selection === 'a' ? ['b'] : ['b', 'c'])
+      assert.equal(c.getSnapshot().activeId, selection === 'a' ? 'b' : 'c')
+      assert.equal(open.mock.callCount(), selection === 'a' ? 1 : 0)
+    }
+  })
+
+  test(version + ' restoring a blank session does not reopen a closed tab or cancel the host', async t => {
+    for (const hostFirst of [false, true]) for (const exposeSignal of [false, true]) {
+      const h = host(modern)
+      if (!exposeSignal) delete h.ctx.layout.navigation
+      h.row('a', { blank: true, cwd: '/project' })
+      h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['b'], closedSessionId: 'a' }))
+      const before = hostFirst ? h.ctx.layout.beginNavigation() : undefined
+      const c = mount(h)
+      t.after(() => c.dispose())
+      // DSH can start an async blank restore on either side of the plugin mount.
+      // It acquires the main session but preserves the existing panel.
+      const restore = before ?? h.ctx.layout.beginNavigation()
+      assert.equal(restore.aborted, false)
+      h.open('a', false)
+      await flush()
+      assert.deepEqual(ids(c), ['b'])
+      assert.equal(c.getSnapshot().activeId, 'b')
+      h.open('a')
+      await flush()
+      assert.equal(c.getSnapshot().activeId, 'a')
+    }
+  })
+
+  test(version + ' an interrupted close never takes priority over newer startup navigation', async t => {
+    for (const action of ['panel', 'reopen', 'create', 'open']) {
+      const h = host(modern)
+      h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['b'], closedSessionId: 'a' }))
+      const work = h.wsList.getSnapshot()
+      h.wsList.set({ ...work, phase: 'pending' })
+      h.open('a')
+      const c = mount(h)
+      t.after(() => c.dispose())
+      const paint = Promise.withResolvers()
+      const opening = action === 'open' && c.openAfterPaint('c', () => paint.promise)
+      const creation = action === 'create' && c.create(undefined, () => paint.promise)
+      const panel = action === 'panel' && c.beginPanelNavigation()
+      if (action === 'reopen') h.open('a')
+      h.wsList.set(work)
+      await flush()
+      if (panel) {
+        assert.equal(panel.aborted, false)
+        c.selectPanel('settings')
+        await flush()
+        assert.deepEqual(ids(c), ['b'])
+      } else if (creation || opening) {
+        paint.resolve()
+        await (creation || opening)
+        const target = creation ? 'new-1' : 'c'
+        assert.deepEqual(ids(c), ['b', target])
+        assert.equal(c.getSnapshot().activeId, target)
+      } else assert.equal(c.getSnapshot().activeId, 'a')
+    }
+  })
+
+  test(version + ' does not reopen a panel already closing with the last session', async t => {
+    const h = host(modern)
+    const navigation = cachedNavigation()
+    navigation.set([{ id: 'market', title: 'Marketplace' }])
+    const c = mount(h, navigation)
+    t.after(() => c.dispose())
+    c.open('a')
+    h.ctx.layout.selectPanel('market')
+    const close = c.closeAfterPaint('a', flush, null)
+    assert.equal(c.getSnapshot().pendingPanelId, null)
+    await close
+    assert.equal(h.panel.getSnapshot().activePanelId, EMPTY_PANEL_ID)
+  })
+
+  test(version + ' a restored window with no sessions waits for its remaining navigation tab', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    for (const delay of [0, 800]) for (const switchAway of [false, true]) {
+      const h = host(modern)
+      h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: [], empty: true }))
+      const navigation = cachedNavigation('market')
+      const c = mount(h, navigation)
+      t.after(() => c.dispose())
+      t.mock.timers.tick(delay)
+      if (delay) assert.equal(c.getSnapshot().restoringPanelIds, null)
+      if (switchAway) h.open('b')
+      navigation.set([{ id: 'market', title: 'Marketplace' }])
+      await flush()
+      assert.equal(h.panel.getSnapshot().activePanelId, switchAway ? null : 'market')
+      assert.deepEqual(ids(c), switchAway ? ['b'] : [])
+      assert.equal(navigation.listenerCount(), 0)
+    }
+  })
+
+  test(version + ' a background blank restore leaves a late panel available unless the user navigates', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    for (const action of ['none', 'sidebar', 'panel', 'open', 'create']) {
+      const h = host(modern)
+      h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: [], empty: true }))
+      h.row('a', { blank: true, cwd: '/project' })
+      const navigation = cachedNavigation('market')
+      const c = mount(h, navigation)
+      t.after(() => c.dispose())
+      h.ctx.layout.beginNavigation()
+      h.open('a', false)
+      await flush()
+      t.mock.timers.tick(800)
+      const paint = Promise.withResolvers()
+      if (action === 'sidebar') h.open('b')
+      const signal = action === 'panel' && c.beginPanelNavigation()
+      const opening = action === 'open' && c.openAfterPaint('b', () => paint.promise)
+      const creating = action === 'create' && c.create(undefined, () => paint.promise)
+      navigation.set([{ id: 'market', title: 'Marketplace' }])
+      await flush()
+      if (signal) {
+        assert.equal(signal.aborted, false)
+        c.selectPanel('settings')
+      }
+      paint.resolve()
+      await (opening || creating)
+      const expected = action === 'none' ? 'market' : action === 'panel' ? 'settings' : null
+      assert.equal(h.panel.getSnapshot().activePanelId, expected, action)
+      assert.equal(navigation.listenerCount(), 0)
+    }
+  })
+
   test(version + ' can roll back a last-tab close after showing an empty strip', async () => {
     const h = host(modern)
     const c = mount(h)
@@ -861,6 +1101,27 @@ for (const modern of [false, true]) {
   })
 }
 
+test('an explicit sidebar reopen wins even when the conversation panel does not change', async t => {
+  for (const alreadySelected of [false, true]) {
+    const h = host(true)
+    h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['b'], closedSessionId: 'a' }))
+    const work = h.wsList.getSnapshot()
+    h.wsList.set({ ...work, phase: 'pending' })
+    if (alreadySelected) h.open('a')
+    // Selecting null again need not publish a new panel snapshot.
+    const unchanged = h.panel.getSnapshot()
+    h.ctx.layout.panelInfo = { getSnapshot: () => unchanged, subscribe: () => () => {} }
+    const c = mount(h)
+    t.after(() => c.dispose())
+    if (!alreadySelected) h.ctx.layout.beginNavigation()
+    h.open('a')
+    h.wsList.set(work)
+    await flush()
+    assert.equal(c.getSnapshot().activeId, 'a')
+    assert.deepEqual(ids(c), ['b', 'a'])
+  }
+})
+
 test('restores valid tab IDs in order from partially invalid window state', () => {
   const h = host(true)
   const key = 'dsh-tab-bar.window.v1'
@@ -971,7 +1232,7 @@ test('0.1 reads the catalog completion when a background run starts and finishes
   again.dispose()
 })
 
-test('the host read state replaces the window record while it is followed', async () => {
+test('the host read state replaces the local record while it is followed', async () => {
   const h = host(true)
   const c = mount(h)
   for (const id of ['a', 'b', 'c']) c.open(id)
@@ -1549,6 +1810,49 @@ function cachedNavigation(...panelIds) {
   return { ...store([]), cachedPanelIds: new Set(panelIds) }
 }
 
+function navigationWithPanels(...ids) {
+  const registry = store(ids)
+  const navigation = createNavigationTabs({
+    slots: {
+      entriesOfSlot: slot => registry.getSnapshot().map(id => ({
+        options: slot === 'main' ? { key: id } : { id, label: id },
+      })),
+      subscribe: (_, notify) => registry.subscribe(notify),
+    },
+    locale: { subscribe: () => () => {} },
+    effect: setup => setup(),
+  })
+  return { navigation, register: id => registry.set([...registry.getSnapshot(), id]) }
+}
+
+test('a missing panel stops delaying later launches but can still register in its original position', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = host(true)
+  const key = 'dsh-tab-bar.navigation.v1'
+  h.data.set(key, JSON.stringify(['settings', 'missing', 'plugins']))
+  h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['a'] }))
+  const { navigation, register } = navigationWithPanels('settings', 'plugins')
+  const c = mount(h, navigation)
+  t.after(() => c.dispose())
+  t.mock.timers.tick(499)
+  assert.deepEqual(JSON.parse(h.data.get(key)), ['settings', 'missing', 'plugins'])
+  t.mock.timers.tick(1)
+  assert.equal(c.getSnapshot().restoringTabIds, null)
+  assert.deepEqual(JSON.parse(h.data.get(key)), ['settings', 'plugins'])
+  navigation.move('plugins', 'settings')
+  assert.deepEqual(JSON.parse(h.data.get(key)), ['plugins', 'settings'])
+  c.dispose()
+  for (const source of [navigation, navigationWithPanels('plugins', 'settings').navigation]) {
+    const reloaded = mount(h, source)
+    assert.equal(reloaded.getSnapshot().restoringTabIds, null)
+    reloaded.dispose()
+  }
+  register('missing')
+  await flush()
+  assert.deepEqual(navigation.getSnapshot().map(tab => tab.id), ['plugins', 'missing', 'settings'])
+  assert.deepEqual(JSON.parse(h.data.get(key)), ['plugins', 'missing', 'settings'])
+})
+
 test('reveals cached sessions and panels as soon as the last cached panel registers', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const h = projectWindow(true)
@@ -1778,6 +2082,28 @@ for (const modern of [false, true]) {
     assert.deepEqual(h.createCalls, [{ workspaceId: 'site' }])
     assert.deepEqual(ids(c), ['api', 'home', 'new-1', 'chart', 'metrics', 'loose'])
     c.dispose()
+  })
+
+  test(version + ' restores tabs after restart and lets the host select a different session', async t => {
+    const first = projectWindow(modern)
+    const previous = mount(first)
+    for (const id of ['api', 'chart', 'home']) previous.open(id)
+    previous.move('home', 0)
+    previous.toggleGroup('board')
+    previous.dispose()
+
+    // Only local storage survives the restart. DSH restores its selection separately.
+    const next = projectWindow(modern)
+    for (const [key, value] of first.data) next.data.set(key, value)
+    const restored = mount(next)
+    t.after(() => restored.dispose())
+    assert.deepEqual(ids(restored), ['home', 'api', 'chart'])
+    assert.deepEqual(restored.getSnapshot().collapsedWorkspaceIds, ['board'])
+    assert.equal(restored.getSnapshot().activeId, null)
+    next.open('api')
+    await flush()
+    assert.equal(restored.getSnapshot().activeId, 'api')
+    assert.deepEqual(ids(restored), ['home', 'api', 'chart'])
   })
 
   test(version + ' restores all tabs from a formerly filtered window and keeps a valid host selection', () => {

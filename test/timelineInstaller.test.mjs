@@ -43,6 +43,37 @@ function setup(t, manager) {
   return { installer, events, connect, disconnect: () => dispose() }
 }
 
+test('queries only Timeline on DSH 0.3 and retries without options only on legacy gateways', async t => {
+  const calls = []
+  let mode = 'modern'
+  const { installer, connect } = setup(t, {
+    async listBundles(...args) {
+      calls.push(args)
+      if (mode === 'offline') throw new Error('disconnected')
+      if (mode === 'rpc') return { ok: false, error: { message: 'unavailable' } }
+      if (mode === 'legacy' && args.length) throw new Error('client api: pluginManager/listBundles expected 0 argument(s), got 1')
+      return ok([{ name, installed: true }])
+    },
+  })
+  connect()
+  await nextTurn()
+  const query = [{ names: [name] }]
+  assert.deepEqual(calls.splice(0), [query])
+  assert.equal(installer.getSnapshot().installed, true)
+  mode = 'legacy'
+  await installer.refresh()
+  assert.deepEqual(calls.splice(0), [query, []])
+  assert.equal(installer.getSnapshot().inventory, 'ready')
+  mode = 'offline'
+  await installer.refresh()
+  assert.deepEqual(calls.splice(0), [query])
+  assert.equal(installer.getSnapshot().inventory, 'failed')
+  mode = 'rpc'
+  await installer.refresh()
+  assert.deepEqual(calls, [query])
+  assert.equal(installer.getSnapshot().inventory, 'failed')
+})
+
 test('installs the inspected Timeline version once and rejoins a lost reply', async t => {
   const inspection = Promise.withResolvers()
   const calls = []
