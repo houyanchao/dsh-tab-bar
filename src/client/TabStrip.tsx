@@ -381,10 +381,10 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     }
   }, [hideHint])
 
-  function hintProps(content: HintContent): DOMAttributes<HTMLButtonElement> {
+  function hintProps(content: HintContent, hoverDelay = 500): DOMAttributes<HTMLButtonElement> {
     return {
       onPointerEnter(event) {
-        if (event.pointerType === 'mouse' && !event.buttons) showHint(event.currentTarget, content, 500)
+        if (event.pointerType === 'mouse' && !event.buttons) showHint(event.currentTarget, content, hoverDelay)
       },
       onFocus(event) {
         if (event.currentTarget.matches(':focus-visible')) showHint(event.currentTarget, content, 0)
@@ -995,7 +995,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     if (index === undefined) return null
     const active = selectedTabId === tab.id
     const title = tabTitle(tab)
-    const details = tab.panel ? undefined : hintProps({ sessionId: tab.id })
+    const details = tab.panel ? undefined : hintProps({ sessionId: tab.id }, 450)
     const accessibleTitle = tab.panel ? title : `${title} · ${name}`
     const closeLabel = `${t('tab.close')} · ${accessibleTitle}`
     const reloading = refreshing.has(tab.id)
