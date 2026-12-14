@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { NavigationTabs } from './navigationTabs.tsx'
+import { workspaceOrderWithPending, workspaceSlots } from './workspaceColor.ts'
 
 export const EMPTY_PANEL_ID = 'dsh-tab-bar-empty'
 const STORAGE_KEY = 'dsh-tab-bar.window.v1'
@@ -60,7 +61,7 @@ export interface TabSnapshot {
   readonly closingLastTab?: true
   readonly refreshableId: string | null
   readonly workspaces: readonly TabWorkspace[]
-  /** Each open group's place among the groups of the strip, left to right. */
+  /** Window-local colors for open groups and their in-flight creations. */
   readonly workspaceColorSlots: ReadonlyMap<string, number>
   readonly collapsedWorkspaceIds: readonly string[]
 }
@@ -312,7 +313,6 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   const conversationService = () => ctx.get ? ctx.get('conversation') as Host['conversation'] : host.conversation
   const saved = readWindow()
   let { ids, empty, restoreSelection, recent, collapsedWorkspaceIds } = saved
-  let workspaceColorSlots: ReadonlyMap<string, number> = new Map()
   const { pendingOwners } = saved
   // Hosts without a shared read state: tabs whose run ended while another tab was selected.
   const finishedUnseen = saved.unread
@@ -361,7 +361,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     creatingWorkspace: null, foregroundCreation: null, showCreationLoadingPage: false, isCreatingTabSelected: false,
     restoringTabIds: ids.length || awaitingPanelIds ? new Set(ids) : null, tabs: [], activeId: null, refreshableId: null,
     restoringPanelIds: awaitingPanelIds,
-    workspaces: choices, workspaceColorSlots, collapsedWorkspaceIds,
+    workspaces: choices, workspaceColorSlots: new Map(), collapsedWorkspaceIds,
   }
 
   // Host reconciliation continues against snapshot while the strip displays the user's pending edits.
@@ -384,6 +384,10 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     }
   }
 
+  function compareWorkspaceOrder(a: SessionTab, b: SessionTab) {
+    return (groupOrder.get(a.workspaceId) ?? choices.length) - (groupOrder.get(b.workspaceId) ?? choices.length)
+  }
+
   function publishCreation(): void {
     snapshot = { ...snapshot, ...creationProjection() }
     publish()
@@ -391,6 +395,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
 
   function publish(): void {
     let next = snapshot
+    const pending = [...pendingCreations.values()]
     if (edits && (edits.closed.size || edits.target !== undefined)) {
       const { closed, target, openPage } = edits
       const activeId = target === undefined ? snapshot.activeId : target
@@ -399,7 +404,11 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         // The workspace history can select a saved session that has no tab yet.
         const list = sessions.list.getSnapshot()
         const row = list.byId[target]
-        if (row) tabs = [...tabs, { id: target, title: sessionTitle(row), workspaceId: ownerOf(target, list), running: !!row.running }]
+        if (row) {
+          const workspaceId = ownerOf(target, list)
+          pending.push(workspaceId)
+          tabs = [...tabs, { id: target, title: sessionTitle(row), workspaceId, running: !!row.running }].sort(compareWorkspaceOrder)
+        }
       }
       next = {
         ...snapshot, activeId: activeId && !closed.has(activeId) ? activeId : null,
@@ -410,6 +419,15 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         ...(!tabs.length && snapshot.tabs.length > 0 && { closingLastTab: true }),
       }
     }
+    // Keep a closing group's color until navigation commits, in case the close rolls back.
+    const open: string[] = []
+    for (const tab of snapshot.tabs) {
+      if (tab.workspaceId && !snapshot.restoringTabIds?.has(tab.id)) open.push(tab.workspaceId)
+    }
+    const order = pending.length ? workspaceOrderWithPending(open, pending, groupOrder.keys()) : open
+    const slots = workspaceSlots(displayed.workspaceColorSlots, order)
+    if (slots !== next.workspaceColorSlots) next = { ...next, workspaceColorSlots: slots }
+    if (!edits) snapshot = next
     if (next === displayed) return
     displayed = next
     for (const notify of listeners) notify()
@@ -694,14 +712,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         ...(unread && { unread }), ...(pendingInteraction && { pendingInteraction }),
       })
     }
-    tabs.sort((a, b) => (groupOrder.get(a.workspaceId) ?? choices.length) - (groupOrder.get(b.workspaceId) ?? choices.length))
-    const slots = new Map<string, number>()
-    for (const { workspaceId } of tabs) {
-      if (workspaceId && !slots.has(workspaceId)) slots.set(workspaceId, slots.size)
-    }
-    if (slots.size !== workspaceColorSlots.size || [...slots].some(([id, slot]) => workspaceColorSlots.get(id) !== slot)) {
-      workspaceColorSlots = slots
-    }
+    tabs.sort(compareWorkspaceOrder)
     if (!restoreSelection) {
       const state = {
         ids, empty: empty || (!!closedOnDeparture && !ids.length),
@@ -735,11 +746,11 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       || snapshot.showCreationLoadingPage !== creation.showCreationLoadingPage || snapshot.isCreatingTabSelected !== creation.isCreatingTabSelected
       || snapshot.restoringTabIds !== restoringTabIds || snapshot.restoringPanelIds !== restoringPanelIds
       || snapshot.activeId !== activeId || snapshot.refreshableId !== refreshableId || snapshot.workspaces !== choices
-      || snapshot.collapsedWorkspaceIds !== collapsedWorkspaceIds || snapshot.workspaceColorSlots !== workspaceColorSlots) {
+      || snapshot.collapsedWorkspaceIds !== collapsedWorkspaceIds) {
       snapshot = {
         ...creation,
         restoringTabIds, restoringPanelIds, tabs: sameTabs ? snapshot.tabs : tabs, activeId, refreshableId, workspaces: choices,
-        collapsedWorkspaceIds, workspaceColorSlots,
+        collapsedWorkspaceIds, workspaceColorSlots: displayed.workspaceColorSlots,
       }
       publish()
     }
@@ -1252,7 +1263,10 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       }
       pendingCreations.delete(order)
       if (!pendingCreations.size) creationOrder.clear()
+      const before = displayed
       sync()
+      // A background failure can release a color without changing the visible placeholder.
+      if (!disposed && displayed === before && target) publish()
     }
   }
 

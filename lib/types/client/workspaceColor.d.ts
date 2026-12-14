@@ -1,8 +1,7 @@
-/** Insert a pending first tab in the same workspace order used for real tabs. */
-export declare function workspaceSlotsDuringCreation(slots: ReadonlyMap<string, number>, workspaceIds: Iterable<string>, creatingWorkspace: string | null): ReadonlyMap<string, number>;
-/** A group's fill color; past the last one, the palette starts over. */
-export declare function workspaceColor(index: number): string;
-/** The color of a group's line and of the outline of its selected tab. */
-export declare function workspaceLine(index: number): string;
-/** The text color for a label filled with `workspaceColor(index)`. */
-export declare function workspaceInk(index: number): string;
+export declare const workspaceColor: (index: number) => string;
+export declare const workspaceInk: (index: number) => string;
+export declare const workspaceLine: (index: number) => string;
+/** Keep colors only for groups still open in this window. */
+export declare function workspaceSlots(previous: ReadonlyMap<string, number>, open: Iterable<string>): ReadonlyMap<string, number>;
+/** Match the strip order even before a pending workspace has a real session. */
+export declare function workspaceOrderWithPending(open: Iterable<string>, pending: Iterable<string>, registry: Iterable<string>): string[];

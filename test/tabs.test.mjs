@@ -478,23 +478,134 @@ test('rechecks that the original is blank when a move races with the first messa
   c.dispose()
 })
 
-test('group colors follow the strip from left to right and count only groups with open tabs', async () => {
+test('workspace colors last only while a group is open, without reading or rewriting saved colors', async t => {
   const h = projectWindow(true)
-  const extra = { ...workspace('extra', ['spare']), path: '/projects/extra' }
-  h.wsList.set({ ...h.wsList.getSnapshot(), items: [extra, ...h.wsList.getSnapshot().items] })
-  h.row('spare', { title: 'Spare' })
+  const legacy = 'dsh-tab-bar.workspace-colors.v1'
+  const saved = 'dsh-tab-bar.workspace-colors.v2'
+  h.data.set(legacy, JSON.stringify([['board', 3]]))
+  h.data.set(saved, JSON.stringify([['site', 'orange']]))
+  const accesses = []
+  for (const method of ['getItem', 'setItem']) {
+    const original = localStorage[method]
+    localStorage[method] = (key, ...args) => {
+      if (key === legacy || key === saved) accesses.push([method, key])
+      return original(key, ...args)
+    }
+  }
   const c = mount(h)
+  t.after(() => c.dispose())
+  const groups = () => [...new Set(c.getSnapshot().tabs.map(tab => tab.workspaceId))]
+  const slots = () => c.getSnapshot().workspaceColorSlots
   c.open('chart')
-  assert.deepEqual([...c.getSnapshot().workspaceColorSlots], [['board', 0]])
+  assert.deepEqual(groups(), ['board'])
+  assert.equal(slots().get('board'), 0)
   c.open('api')
-  assert.deepEqual([...c.getSnapshot().workspaceColorSlots], [['site', 0], ['board', 1]])
-  const before = c.getSnapshot().workspaceColorSlots
+  const both = slots()
+  assert.deepEqual(both, new Map([['board', 0], ['site', 1]]))
+  c.open('home')
   c.open('loose')
   c.toggleGroup('site')
-  assert.equal(c.getSnapshot().workspaceColorSlots, before)
+  assert.deepEqual(groups(), ['site', 'board', ''])
+  assert.equal(slots(), both)
+
+  const work = h.wsList.getSnapshot()
+  h.wsList.set({ ...work, items: [...work.items].reverse() })
+  await flush()
+  assert.deepEqual(groups(), ['board', 'site', ''])
+  assert.equal(slots(), both)
   c.close('api')
-  assert.deepEqual([...c.getSnapshot().workspaceColorSlots], [['board', 0]])
+  assert.equal(slots(), both)
+  c.close('chart')
+  assert.deepEqual(groups(), ['site', ''])
+  assert.deepEqual([...slots()], [['site', 1]])
+  c.open('metrics')
+  assert.deepEqual(groups(), ['board', 'site', ''])
+  assert.deepEqual(slots(), both)
+  assert.deepEqual(accesses, [])
+})
+
+test('a fresh controller allocates in restored strip order rather than remembering opening order', () => {
+  const first = projectWindow(true)
+  const c = mount(first)
+  c.open('chart')
+  c.open('home')
+  assert.equal(c.getSnapshot().workspaceColorSlots.get('site'), 1)
   c.dispose()
+  const second = projectWindow(true)
+  for (const [key, value] of first.data) second.data.set(key, value)
+  const restored = mount(second)
+  assert.deepEqual(restored.getSnapshot().workspaceColorSlots, new Map([['site', 0], ['board', 1]]))
+  restored.dispose()
+})
+
+test('new tabs reserve a color on first paint and release it if creation fails', async t => {
+  const h = projectWindow(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('chart')
+  const fail = Promise.withResolvers()
+  const failed = c.create('site', () => fail.promise)
+  assert.equal(c.getSnapshot().workspaceColorSlots.get('site'), 1)
+  fail.reject(new Error('failed to create'))
+  await assert.rejects(failed, /failed to create/)
+  assert.deepEqual([...c.getSnapshot().workspaceColorSlots], [['board', 0]])
+  const creation = c.create('site', () => Promise.resolve())
+  const preview = c.getSnapshot().workspaceColorSlots
+  assert.equal(preview.get('site'), 1)
+  await creation
+  assert.equal(c.getSnapshot().workspaceColorSlots, preview)
+})
+
+test('a failed close retains its color even when an earlier color is free', async t => {
+  const h = projectWindow(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('chart')
+  c.open('loose')
+  c.open('home')
+  c.close('chart')
+  assert.equal(c.getSnapshot().workspaceColorSlots.get('site'), 1)
+  h.ctx.uiWorkspace.openSession = () => { throw new Error('could not navigate') }
+  await assert.rejects(c.closeAfterPaint('home', () => Promise.resolve()), /could not navigate/)
+  assert.equal(c.getSnapshot().workspaceColorSlots.get('site'), 1)
+})
+
+test('a failed background creation releases its slot without recoloring a later creation', async t => {
+  const h = projectWindow(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const failed = c.create('site', () => first.promise)
+  const pending = c.create('board', () => second.promise)
+  assert.equal(c.getSnapshot().workspaceColorSlots.get('board'), 1)
+  first.reject(new Error('offline'))
+  await assert.rejects(failed, /offline/)
+  assert.deepEqual([...c.getSnapshot().workspaceColorSlots], [['board', 1]])
+  second.resolve()
+  await pending
+  c.open('home')
+  assert.deepEqual(c.getSnapshot().workspaceColorSlots, new Map([['site', 0], ['board', 1]]))
+})
+
+test('opening history shows the group in its final position before the first paint', async t => {
+  const h = projectWindow(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('chart')
+  c.open('loose')
+  const paint = Promise.withResolvers()
+  const opening = c.openAfterPaint('home', () => paint.promise)
+  assert.deepEqual(ids(c), ['home', 'chart', 'loose'])
+  const preview = c.getSnapshot().workspaceColorSlots
+  assert.deepEqual(preview, new Map([['site', 1], ['board', 0]]))
+  h.list.set({ ...h.list.getSnapshot() })
+  await flush()
+  assert.deepEqual(ids(c), ['home', 'chart', 'loose'])
+  paint.resolve()
+  await opening
+  assert.deepEqual(ids(c), ['home', 'chart', 'loose'])
+  assert.equal(c.getSnapshot().workspaceColorSlots, preview)
 })
 
 for (const modern of [false, true]) {

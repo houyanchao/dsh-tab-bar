@@ -15,7 +15,7 @@ import { FadingLabel } from './FadingLabel.tsx'
 import { WorkspaceGroup, type WorkspaceContextMenu } from './WorkspaceGroup.tsx'
 import { animateTabLanding, sidebarWorkspaceDrop, startTabPointerDrag } from './tabDrag.ts'
 import type { TabMenuAction, TabMenuBridge } from './tabMenu.ts'
-import { workspaceColor, workspaceInk, workspaceLine, workspaceSlotsDuringCreation } from './workspaceColor.ts'
+import { workspaceColor, workspaceInk, workspaceLine, workspaceOrderWithPending } from './workspaceColor.ts'
 import css from './tabs.module.css'
 import compactHeader from './compactHeader.module.css'
 
@@ -974,17 +974,13 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     if (group) group.push(tab)
     else groups.set(tab.workspaceId, [tab])
   }
-  // A workspace can be creating its first open tab from a navigation page.
-  const colorSlots = workspaceSlotsDuringCreation(workspaceColorSlots, workspacesById.keys(), creatingWorkspace)
+  // A pending first tab belongs in host order even if it reused an earlier color.
   const groupIds = creatingWorkspace == null || groups.has(creatingWorkspace) ? [...groups.keys()]
-    : [...new Set([...colorSlots.keys(), ...groups.keys(), creatingWorkspace])]
-      .filter(id => groups.has(id) || id === creatingWorkspace)
+    : workspaceOrderWithPending(groups.keys(), [creatingWorkspace], workspacesById.keys())
 
-  function workspaceStyle(id: string): CSSProperties {
-    const slot = colorSlots.get(id)
-    if (slot === undefined) {
-      return { '--workspace-color': 'var(--tabs-muted)', '--workspace-line': 'var(--tabs-muted)', '--workspace-ink': 'var(--tabs-page)' } as CSSProperties
-    }
+  function workspaceStyle(id: string): CSSProperties | undefined {
+    const slot = workspaceColorSlots.get(id)
+    if (slot === undefined) return
     return {
       '--workspace-color': workspaceColor(slot), '--workspace-line': workspaceLine(slot), '--workspace-ink': workspaceInk(slot),
     } as CSSProperties

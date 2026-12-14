@@ -53,7 +53,7 @@ export interface TabSnapshot {
     readonly closingLastTab?: true;
     readonly refreshableId: string | null;
     readonly workspaces: readonly TabWorkspace[];
-    /** Each open group's place among the groups of the strip, left to right. */
+    /** Window-local colors for open groups and their in-flight creations. */
     readonly workspaceColorSlots: ReadonlyMap<string, number>;
     readonly collapsedWorkspaceIds: readonly string[];
 }

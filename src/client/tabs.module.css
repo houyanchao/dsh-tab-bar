@@ -142,8 +142,7 @@
   }
 }
 
-/* Chrome's group colors as they are: the line in the group's line color, the
-   label filled with the group color and lettered in its contrasting ink. */
+/* A stronger shade of the label hue ties the rail to the selected tab. */
 .strip, .groupControls, .item {
   --group-rail: var(--workspace-line, var(--tabs-muted));
 }
@@ -225,7 +224,7 @@
 .groupControls:first-child { margin-inline-start: 0; }
 .strip .groupHeader {
   --group-face-inset: 2px;
-  --group-highlight-shadow: inset 0 0 0 100px color-mix(in srgb, var(--workspace-ink, currentColor) 14%, transparent);
+  --group-highlight-shadow: inset 0 0 0 100px color-mix(in srgb, var(--workspace-ink, currentColor) 10%, transparent);
   position: relative;
   isolation: isolate;
   display: grid;
@@ -262,8 +261,8 @@
   padding-inline: 3px;
   border-radius: 999px;
   transform: translateX(2px);
-  background: rgb(255 255 255 / 92%);
-  color: light-dark(var(--tabs-text), #202124);
+  background: light-dark(rgb(255 255 255 / 68%), rgb(0 0 0 / 28%));
+  color: inherit;
   font-size: .85em;
   font-weight: 500;
   line-height: 1;
