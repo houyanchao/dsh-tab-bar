@@ -82,6 +82,8 @@ export interface TabController {
   refresh(id: string): Promise<void>
   close(id: string): void
   closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>
+  /** Close the workspace's open tabs, including those hidden by its collapsed header. */
+  closeGroupAfterPaint(workspaceId: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>
   /** Close every tab after `id` in strip order, or only those in its own group. */
   closeToRight(id: string, sameGroup: boolean): void
   closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>
@@ -870,10 +872,10 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     return attempt
   }
 
-  function neighborAfterClose(state: TabSnapshot, index: number, owner = state.tabs[index]!.workspaceId): string | null {
+  function neighborAfterClose(state: TabSnapshot, index: number, owner = state.tabs[index]!.workspaceId, closing?: ReadonlySet<string>): string | null {
     const { tabs, restoringTabIds } = state
     const ordered = index < 0 ? tabs : [...tabs.slice(index + 1), ...tabs.slice(0, index).reverse()]
-    const neighbors = ordered.filter(tab => !restoringTabIds?.has(tab.id))
+    const neighbors = ordered.filter(tab => !restoringTabIds?.has(tab.id) && !closing?.has(tab.id))
     const neighbor = neighbors.find(tab => tab.workspaceId === owner)
       ?? neighbors.find(tab => !collapsedWorkspaceIds.includes(tab.workspaceId))
       ?? neighbors[0]
@@ -1010,12 +1012,25 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     return applyAfterPaint(change, afterPaint)
   }
 
-  function closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
-    const index = displayed.tabs.findIndex(tab => tab.id === id)
+  function closeWithNeighborAfterPaint(closing: ReadonlySet<string>, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
+    const { tabs, activeId } = displayed
+    const index = tabs.findIndex(tab => closing.has(tab.id))
     if (disposed || index < 0) return Promise.resolve()
-    const target = displayed.activeId === id || displayed.tabs.length === 1 ? neighborAfterClose(displayed, index) : undefined
+    const target = closing.size === tabs.length || (activeId !== null && closing.has(activeId))
+      ? neighborAfterClose(displayed, index, tabs[index]!.workspaceId, closing) : undefined
     const panel = target === null && remainingPanel !== null ? panelAfterLastSession(remainingPanel) : undefined
-    return closeTabsAfterPaint([id], target, afterPaint, panel)
+    return closeTabsAfterPaint(closing, target, afterPaint, panel)
+  }
+
+  function closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
+    return closeWithNeighborAfterPaint(new Set([id]), afterPaint, remainingPanel)
+  }
+
+  function closeGroupAfterPaint(workspaceId: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
+    if (!workspaceId) return Promise.resolve()
+    const { tabs, restoringTabIds } = displayed
+    const closing = new Set(tabs.filter(tab => tab.workspaceId === workspaceId && !restoringTabIds?.has(tab.id)).map(tab => tab.id))
+    return closeWithNeighborAfterPaint(closing, afterPaint, remainingPanel)
   }
 
   function tabsToRight(state: TabSnapshot, id: string, sameGroup: boolean): Set<string> {
@@ -1307,7 +1322,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         sync()
       } else layout.selectPanel(id)
     },
-    open, openAfterPaint, canRefresh, refresh, close, closeAfterPaint, closeToRight, closeToRightAfterPaint,
+    open, openAfterPaint, canRefresh, refresh, close, closeAfterPaint, closeGroupAfterPaint, closeToRight, closeToRightAfterPaint,
     move, canMoveBlank, moveBlank, toggleGroup, create,
     followStatus(source) {
       if (disposed) return () => {}

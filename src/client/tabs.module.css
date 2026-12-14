@@ -28,6 +28,7 @@
   --tabs-leading-clearance: max(0px, var(--dsh-frame-leading-clearance, 0px));
   --tabs-rail-width: 2px;
   --tabs-gap: 1px;
+  --group-motion: 200ms cubic-bezier(.3, 0, .2, 1);
   position: relative;
   isolation: isolate;
   display: flex;
@@ -101,15 +102,54 @@
   display: flex;
   container: dsh-session-tab / inline-size;
   --tabs-ideal-width: 176px;
+  --tabs-min-width: 88px;
   flex: var(--tabs-group-flex, 0 1 var(--tabs-close-width, var(--tabs-ideal-width)));
   box-sizing: border-box;
   width: var(--tabs-close-width, var(--tabs-ideal-width));
-  min-width: 88px;
+  min-width: var(--tabs-min-width);
   user-select: none;
 }
 
-.item:is([data-tab-workspace], [data-dsh-tab-bar="creating"]) { min-width: 100px; }
+.item:is([data-tab-workspace], [data-dsh-tab-bar="creating"]) { --tabs-min-width: 100px; }
 .item + .item { margin-inline-start: var(--tabs-gap); }
+
+@property --dsh-tab-bar-open {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .item[data-group-motion] {
+    /* The natural flex basis can exceed the current width in a crowded strip. */
+    flex-basis: calc(var(--tabs-fold-width, var(--tabs-ideal-width)) * var(--dsh-tab-bar-open));
+    min-width: calc(var(--tabs-min-width) * var(--dsh-tab-bar-open));
+    transition: --dsh-tab-bar-open var(--group-motion);
+  }
+  /* Button padding must not create horizontal overflow as tabs shrink to zero.
+     Leave the rail's extension into the next workspace unclipped. */
+  .item[data-group-motion]:not(:has(+ .groupControls)) {
+    overflow: clip;
+    overflow-clip-margin: var(--tabs-gap);
+  }
+  /* Fade controls before they collide, keeping the group's rail continuous. */
+  .item[data-group-motion] :is(.tab > *, .close), .item[data-group-motion]::before {
+    opacity: calc(2 * var(--dsh-tab-bar-open) - 1);
+  }
+  .item + .item[data-group-motion] {
+    margin-inline-start: calc(var(--tabs-gap) * var(--dsh-tab-bar-open));
+  }
+  .item[data-group-motion]:has(+ .item[data-active]) {
+    margin-inline-end: calc(var(--tabs-gap) * (var(--dsh-tab-bar-open) - 1));
+  }
+  .item[data-group-motion="out"] {
+    --dsh-tab-bar-open: 0;
+    pointer-events: none;
+  }
+  @starting-style {
+    .item[data-group-motion="in"] { --dsh-tab-bar-open: 0; }
+  }
+}
 
 @property --dsh-tab-bar-release-width {
   syntax: '<length>';
@@ -222,23 +262,27 @@
 }
 
 .groupControls:first-child { margin-inline-start: 0; }
-.strip .groupHeader {
+.groupFace {
   --group-face-inset: 2px;
   --group-highlight-shadow: inset 0 0 0 100px color-mix(in srgb, var(--workspace-ink, currentColor) 10%, transparent);
   position: relative;
   isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+}
+.strip .groupHeader {
+  flex: none;
   display: grid;
-  grid-auto-flow: column;
+  grid-template-columns: minmax(0, auto) max-content;
   align-content: center;
   align-items: center;
-  gap: 4px;
   box-sizing: border-box;
   max-inline-size: 104px;
   min-block-size: 28px;
   padding: var(--group-face-inset) 7px;
   border-radius: 6px;
 }
-.groupHeader::before {
+.groupFace::before {
   content: '';
   position: absolute;
   z-index: -1;
@@ -248,19 +292,51 @@
   pointer-events: none;
 }
 /* aria-controls links this button to its open, portalled session menu. */
-.groupHeader[aria-controls]::before { box-shadow: var(--group-highlight-shadow); }
+.groupFace:has([aria-controls])::before { box-shadow: var(--group-highlight-shadow); }
 .groupName {
   max-inline-size: 8em;
 }
+/* The count and close action enter independently from the right edge. */
+.countSlot, .groupCloseSlot {
+  --slot-scale: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 0fr);
+  justify-content: end;
+  opacity: var(--slot-scale);
+  pointer-events: none;
+}
+/* Keep the close action focusable for reverse Tab and host focus restoration. */
+.countSlot:not([data-visible]) { visibility: hidden; }
+.groupCloseSlot { overflow: clip; }
+.list[data-reordering] .groupCloseSlot { display: none; }
+.countSlot[data-visible],
+.groupCloseSlot[data-visible],
+.groupFace:has(:focus-visible) .groupCloseSlot {
+  --slot-scale: 1;
+  grid-template-columns: minmax(0, 1fr);
+  pointer-events: auto;
+}
+.groupCount, .groupClose {
+  scale: var(--slot-scale);
+  transform-origin: right center;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .countSlot, .groupCloseSlot {
+    transition: grid-template-columns var(--group-motion), opacity var(--group-motion), visibility var(--group-motion);
+  }
+  .groupCount, .groupClose { transition: scale var(--group-motion); }
+}
 .groupCount {
   display: inline-grid;
+  justify-self: end;
+  margin-inline-start: 4px;
   place-items: center;
   box-sizing: border-box;
   min-inline-size: 16px;
   min-block-size: 16px;
   padding-inline: 3px;
   border-radius: 999px;
-  transform: translateX(2px);
+  translate: 2px;
   background: light-dark(rgb(255 255 255 / 68%), rgb(0 0 0 / 28%));
   color: inherit;
   font-size: .85em;
@@ -268,6 +344,20 @@
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
+.strip .groupClose {
+  display: grid;
+  justify-self: end;
+  place-items: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 24px;
+  padding: 0 4px 0 0;
+  border-radius: 6px;
+}
+.groupClose:is(:hover, :focus-visible) svg {
+  background: color-mix(in srgb, currentColor 15%, transparent);
+}
+.groupClose:active svg { background: color-mix(in srgb, currentColor 24%, transparent); }
 
 /* Keep the rail at the strip edge regardless of the label's line height. */
 .groupControls::after, .item[data-grouped]:not([data-active]) .tab::after {
@@ -576,7 +666,7 @@
 
 .list:empty + .add { margin-inline-start: 12px; }
 
-.close svg, .refresh svg, .add svg, .about svg {
+.close svg, .groupClose svg, .refresh svg, .add svg, .about svg {
   display: block;
   width: 14px;
   height: 14px;
@@ -586,6 +676,12 @@
   stroke-linecap: round;
 }
 
+.groupClose svg {
+  box-sizing: content-box;
+  padding: 2px;
+  border-radius: 50%;
+  stroke-width: 2;
+}
 .add svg, .about svg { width: 16px; height: 16px; }
 
 /* The host Toast portals to body and exposes only its icon for customization. */
@@ -725,7 +821,7 @@
   .list:not([data-reordering]) :is(.close, .refresh):active::before { background: var(--dsw-alias-interactive-bg-hover-accent, var(--tabs-pressed)); }
   .strip .add:hover { background: var(--tabs-hover); }
   /* A wash of the label's own ink: darker on pale colors, lighter on deep ones. */
-  .strip .groupHeader:hover::before {
+  .strip .groupFace:hover::before {
     box-shadow: var(--group-highlight-shadow);
   }
   .strip :is(.add, .about):active { background: var(--tabs-pressed); }
@@ -743,7 +839,8 @@
 
 @media (hover: none), (pointer: coarse) {
   .mount, .creationGuard { --tabs-strip-height: 48px; }
-  .strip .groupHeader { --group-face-inset: 6px; min-block-size: 40px; }
+  .groupFace { --group-face-inset: 6px; }
+  .strip .groupHeader { min-block-size: 40px; }
   .groupControls, .item { height: 44px; }
   .strip .close { width: 32px; height: 32px; inset-inline-end: 0; }
   .strip :is(.add, .about) { height: 36px; width: 36px; }
@@ -764,9 +861,14 @@
   .tabCaption { gap: 2px; }
 }
 
+/* Controls stay transparent through half the widest tab's 176px expansion. */
+@container dsh-session-tab (max-width: 88px) {
+  .item[data-group-motion] > button { pointer-events: none; }
+}
+
 @container (max-width: 520px) {
-  .item { --tabs-ideal-width: 150px; min-width: 84px; }
-  .item:is([data-tab-workspace], [data-dsh-tab-bar="creating"]) { min-width: 88px; }
+  .item { --tabs-ideal-width: 150px; --tabs-min-width: 84px; }
+  .item:is([data-tab-workspace], [data-dsh-tab-bar="creating"]) { --tabs-min-width: 88px; }
   .groupName { max-inline-size: 6em; }
 }
 
@@ -792,7 +894,7 @@
   }
   .surface, .strip::after, .groupControls::after, .tab::after { forced-color-adjust: none; }
   .strip, .groupControls, .item { --group-rail: ButtonText; }
-  .groupHeader::before { border: 1px solid ButtonText; }
-  .groupHeader[aria-controls]::before { border-color: Highlight; }
+  .groupFace::before { border: 1px solid ButtonText; }
+  .groupFace:has([aria-controls])::before { border-color: Highlight; }
   .status { color: Highlight; }
 }

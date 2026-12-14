@@ -39,7 +39,9 @@ interface WorkspaceGroupProps {
   t: Translate<TabKey>
   previewOpen: boolean
   setPreviewOpen: Dispatch<SetStateAction<string | null>>
+  onHover: () => void
   onToggle: (event: MouseEvent<HTMLButtonElement>) => void
+  onCloseGroup: (workspaceId: string) => void
   onOpen: (id: string) => void
   onCreate: (workspaceId: string) => Promise<void>
 }
@@ -148,9 +150,11 @@ Pick<WorkspaceGroupProps, 'controller' | 'workspaceId' | 'openTabs' | 'activeId'
 }
 
 export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, creating, controller, t, previewOpen,
-  setPreviewOpen, onToggle, onOpen, onCreate }: WorkspaceGroupProps) {
+  setPreviewOpen, onHover, onToggle, onCloseGroup, onOpen, onCreate }: WorkspaceGroupProps) {
   const count = openTabs.length
+  const [hovered, setHovered] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
+  const closeReadyAt = useRef(0)
   const panel = useRef<HTMLDivElement>(null)
   const timer = useRef<number | undefined>(undefined)
   const enterWithKeyboard = useRef(false)
@@ -280,6 +284,7 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
   }
 
   const action = collapsed ? t('group.expand', { name, count: String(count) }) : t('group.collapse', { name })
+  const closeLabel = t('group.close', { name, count: String(count) })
   const previewKeys: TriggerProps = {
     onKeyDown(event) {
       if (event.key !== 'ArrowDown') return
@@ -297,21 +302,51 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
     return { kind: 'workspace', value: { workspaceId, path, displayTitle: name } }
   }, previewKeys) : previewKeys
   return <>
-    <button ref={anchor} className={tabs.groupHeader} type="button" data-dsh-tab-bar="group"
-      aria-expanded={previewOpen} aria-label={action} aria-haspopup="dialog" aria-controls={previewOpen ? panelId : undefined}
-      aria-keyshortcuts={hasContextMenu ? 'ArrowDown Shift+F10 ContextMenu' : 'ArrowDown'}
-      {...triggerProps}
+    <div className={tabs.groupFace}
       onPointerEnter={event => {
-        window.clearTimeout(timer.current)
-        if (event.pointerType === 'mouse' && !event.buttons && !previewOpen) {
-          timer.current = window.setTimeout(() => show(false), 350)
-        }
+        if (event.pointerType !== 'mouse' || event.buttons || !count) return
+        onHover()
+        setHovered(true)
       }}
-      onPointerLeave={leave} onPointerDown={dismiss}
-      onClick={event => { dismiss(); onToggle(event) }}>
-      <FadingLabel className={tabs.groupName}>{name}</FadingLabel>
-      {collapsed && <span className={tabs.groupCount} data-group-count="">{count}</span>}
-    </button>
+      onPointerLeave={() => setHovered(false)}>
+      <button ref={anchor} className={tabs.groupHeader} type="button" data-dsh-tab-bar="group"
+        aria-expanded={previewOpen} aria-label={action} aria-haspopup="dialog" aria-controls={previewOpen ? panelId : undefined}
+        aria-keyshortcuts={hasContextMenu ? 'ArrowDown Shift+F10 ContextMenu' : 'ArrowDown'}
+        {...triggerProps}
+        onPointerEnter={event => {
+          window.clearTimeout(timer.current)
+          if (event.pointerType === 'mouse' && !event.buttons && !previewOpen) {
+            timer.current = window.setTimeout(() => show(false), 350)
+          }
+        }}
+        onPointerLeave={leave} onPointerDown={dismiss}
+        onClick={event => { dismiss(); onToggle(event) }}>
+        <FadingLabel className={tabs.groupName}>{name}</FadingLabel>
+        <span className={tabs.countSlot} aria-hidden="true" data-visible={collapsed || undefined}>
+          <span className={tabs.groupCount} data-group-count={collapsed ? '' : undefined}>{count}</span>
+        </span>
+      </button>
+      {count > 0 && <span className={tabs.groupCloseSlot} data-visible={hovered || undefined}>
+        <button className={tabs.groupClose} type="button" data-dsh-tab-bar="group-close"
+          title={closeLabel} aria-label={closeLabel}
+          onPointerEnter={event => {
+            dismiss()
+            // A shrinking count or a preceding group can slide the action under
+            // a stationary pointer. An intentional move onto the icon is immediate.
+            closeReadyAt.current = event.timeStamp + 200
+          }}
+          onPointerMove={() => { closeReadyAt.current = 0 }}
+          onFocus={dismiss}
+          onMouseDown={event => { if (event.button === 0) event.preventDefault() }}
+          onClick={event => {
+            if (event.detail && event.timeStamp < closeReadyAt.current) return
+            dismiss()
+            onCloseGroup(workspaceId)
+          }}>
+          <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8" /></svg>
+        </button>
+      </span>}
+    </div>
     {previewOpen && createPortal(
       <div id={panelId} ref={panel} className={css.panel} role="dialog" aria-labelledby={titleId}
         data-dsh-tab-bar="workspace-sessions" data-workspace-id={workspaceId}

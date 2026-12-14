@@ -117,8 +117,16 @@ function revealTab(list: HTMLElement, item: HTMLElement): void {
 
 function tabWidthSample(list: HTMLElement): HTMLElement | null {
   // A panel can shrink further than a session. Its width provides the shared
-  // flex basis while each session still respects its own minimum.
-  return list.querySelector<HTMLElement>('[data-tab-panel]') ?? list.querySelector<HTMLElement>('[data-tab-workspace]')
+  // flex basis while each session still respects its own minimum. Never use
+  // a partially folded session as the width for the whole strip.
+  return list.querySelector<HTMLElement>('[data-tab-panel]')
+    ?? list.querySelector<HTMLElement>('[data-tab-workspace]:not([data-group-motion])')
+}
+
+function groupTransitions(list: HTMLElement) {
+  return list.getAnimations({ subtree: true }).filter(animation =>
+    animation instanceof CSSTransition && (animation.transitionProperty === '--dsh-tab-bar-open'
+      || animation.transitionProperty === 'grid-template-columns'))
 }
 
 function markOverflow(list: HTMLElement): void {
@@ -147,10 +155,11 @@ function useTabMount(navigationPage: boolean): { seat: HTMLDivElement } | null {
       const button = event.target
       forget()
       if (!(button instanceof HTMLButtonElement) || !seat.contains(button) || !button.matches(':focus-visible')) return
-      if (button.dataset.dshTabBar === 'group') {
+      const control = button.dataset.dshTabBar
+      if (control === 'group' || control === 'group-close') {
         const id = button.closest<HTMLElement>('[data-workspace-id]')?.dataset.workspaceId
-        if (id) focusedControl.current = `[data-workspace-id="${CSS.escape(id)}"] > [data-dsh-tab-bar="group"]`
-      } else if (button.dataset.dshTabBar === 'tab') {
+        if (id) focusedControl.current = `[data-workspace-id="${CSS.escape(id)}"] [data-dsh-tab-bar="${control}"]`
+      } else if (control === 'tab') {
         const id = button.dataset.sessionId ?? button.dataset.panelId
         if (id) focusedControl.current = `[role="tab"][data-${button.dataset.sessionId ? 'session' : 'panel'}-id="${CSS.escape(id)}"]`
       }
@@ -308,6 +317,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
   // An empty string means the add button. Session ids are always nonempty.
   const pendingFocus = useRef<string | null>(null)
   const expandingGroup = useRef<{ button: HTMLButtonElement, left: number } | null>(null)
+  const [togglingGroups, setTogglingGroups] = useState<ReadonlySet<string> | null>(null)
   const [heldGroupWidth, setHeldGroupWidth] = useState<string | null>(null)
   const widthAnimation = useRef<Animation | null>(null)
   const widthAtClose = useRef<{ mount: number, actions: number } | null>(null)
@@ -433,22 +443,43 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
 
   useLayoutEffect(() => stopWidthAnimation, [mount, activeId, visibleTabs.length, collapsedWorkspaceIds, stopWidthAnimation])
 
+  // If the preceding tabs shrink on hover, the close button could slide under
+  // the pointer that was meant to toggle the group.
+  function holdGroupWidth(): void {
+    const list = scroller.current
+    if (!list || heldGroupWidth !== null || list.hasAttribute('data-reordering')) return
+    // With only group headers visible, auto uses the responsive tab width.
+    const item = tabWidthSample(list)
+    setHeldGroupWidth(item ? getComputedStyle(item).width : 'auto')
+  }
+
   function toggleGroup(workspaceId: string, event: MouseEvent<HTMLButtonElement>): void {
     const list = scroller.current
+    if (list && !list.hasAttribute('data-reordering') && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setTogglingGroups(groups => new Set(groups).add(workspaceId))
+    }
     if (list && isMouseClick(event)) {
       if (collapsed.has(workspaceId)) {
         const button = event.currentTarget
         expandingGroup.current = { button, left: button.getBoundingClientRect().left }
       }
-      if (heldGroupWidth === null) {
-        // With only group headers visible, auto uses the responsive tab width.
-        const item = tabWidthSample(list)
-        setHeldGroupWidth(item ? getComputedStyle(item).width : 'auto')
-      }
+      holdGroupWidth()
     }
     releaseCloseWidth()
     controller.toggleGroup(workspaceId)
   }
+
+  // Keep departing tabs in the flex row only until the width transition ends.
+  // A second click reverses the existing transitions from their current sizes.
+  useLayoutEffect(() => {
+    const list = scroller.current
+    if (!list || !togglingGroups) return
+    let current = true
+    void Promise.allSettled(groupTransitions(list).map(animation => animation.finished)).then(() => {
+      if (current) setTogglingGroups(null)
+    })
+    return () => { current = false }
+  }, [togglingGroups, mount])
 
   useEffect(() => {
     if (refreshFeedback?.ok !== false) return
@@ -511,6 +542,15 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       observer.disconnect()
     }
   }, [selectedTabId, isCreatingTabSelected, mount, attachment, releaseCloseWidth, stopWidthAnimation])
+
+  // Hover can change the scrollable width without resizing the viewport.
+  useLayoutEffect(() => {
+    const list = scroller.current
+    if (!list) return
+    const observer = new ResizeObserver(() => markOverflow(list))
+    for (const group of list.querySelectorAll('[data-workspace-id]')) observer.observe(group)
+    return () => observer.disconnect()
+  }, [mount, tabs, creatingWorkspace])
 
   useEffect(() => {
     const list = scroller.current
@@ -625,7 +665,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       if (id && scroller.current && button?.parentElement) revealTab(scroller.current, button.parentElement)
     })
     return () => cancelAnimationFrame(frame)
-  }, [tabs, panelTabs, closedBehindCreation, activeId, collapsedWorkspaceIds, heldGroupWidth, mount, attachment, error])
+  }, [tabs, panelTabs, closedBehindCreation, activeId, collapsedWorkspaceIds, togglingGroups, heldGroupWidth, mount, attachment, error])
 
   useLayoutEffect(() => {
     const pending = workspaceLanding.current
@@ -737,6 +777,35 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     }
   }
 
+  function closeSessions(target: { tabId: string } | { workspaceId: string }, restoreFocus: boolean): Promise<void> {
+    const selectedPanel = displayedPanels.find(panel => panel.id === selectedTabId)
+    const remaining = (selectedPanel ?? displayedPanels[0])?.panel?.id ?? null
+    const closed = 'tabId' in target
+      ? controller.closeAfterPaint(target.tabId, afterPaint, remaining)
+      : controller.closeGroupAfterPaint(target.workspaceId, afterPaint, remaining)
+    if (restoreFocus) {
+      const current = controller.getSnapshot()
+      pendingFocus.current = current.pendingPanelId ? 'panel:' + current.pendingPanelId : selectedPanel?.id ?? current.activeId ?? ''
+    }
+    return closed
+  }
+
+  const closeGroup = async (workspaceId: string): Promise<void> => {
+    // Keep focus in the editor or another group unless its control is going away.
+    const focused = document.activeElement?.closest<HTMLElement>('[data-workspace-id], [data-tab-workspace]')
+    const restoreFocus = !!focused && !!scroller.current?.contains(focused)
+      && (focused.dataset.workspaceId ?? focused.dataset.tabWorkspace) === workspaceId
+    hideHint()
+    releaseCloseWidth()
+    setError(null)
+    try {
+      await closeSessions({ workspaceId }, restoreFocus)
+    } catch {
+      pendingFocus.current = restoreFocus ? selectedTabId ?? '' : null
+      setError('error.close')
+    }
+  }
+
   const close = async (id: string, index: number, mouse = false): Promise<void> => {
     setError(null)
     const item = tabButtons.current.get(id)?.parentElement
@@ -775,14 +844,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           navigation.remove(tab.panel.id)
         }
       } else {
-        const selectedPanel = displayedPanels.find(panel => panel.id === selectedTabId)
-        const remainingPanel = selectedPanel ?? displayedPanels[0]
-        const closed = controller.closeAfterPaint(id, afterPaint, remainingPanel?.panel?.id ?? null)
-        if (restoreFocus) {
-          const current = controller.getSnapshot()
-          pendingFocus.current = current.pendingPanelId ? 'panel:' + current.pendingPanelId : selectedPanel?.id ?? current.activeId ?? ''
-        }
-        await closed
+        await closeSessions({ tabId: id }, restoreFocus)
       }
     } catch {
       releaseCloseWidth()
@@ -905,6 +967,12 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     const list = scroller.current
     const item = event.currentTarget.parentElement
     if (!list || !item || !event.isPrimary || event.button !== 0 || event.pointerType === 'touch') return
+    if (togglingGroups) {
+      // Keep this click on the pressed tab while settling the row for drag measurements.
+      try { event.currentTarget.setPointerCapture(event.pointerId) } catch { return }
+      for (const transition of groupTransitions(list)) transition.finish()
+      flushSync(() => setTogglingGroups(null))
+    }
     stopDrag.current?.()
     for (const animation of workspaceAnimations.current) animation.cancel()
     workspaceAnimations.current = []
@@ -986,10 +1054,16 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     } as CSSProperties
   }
 
+  function groupMotion(id: string, selected: boolean) {
+    if (selected || !togglingGroups?.has(id)) return
+    return collapsed.has(id) ? 'out' : 'in'
+  }
+
   function renderTab(tab: StripTab, name: string, groupStyle?: CSSProperties) {
-    const index = visibleIndices.get(tab.id)
-    if (index === undefined) return null
     const active = selectedTabId === tab.id
+    const motion = groupMotion(tab.workspaceId, active)
+    const index = visibleIndices.get(tab.id) ?? -1
+    if (index < 0 && motion !== 'out') return null
     const title = tabTitle(tab)
     const details = tab.panel ? undefined : hintProps({ sessionId: tab.id }, 450)
     const accessibleTitle = tab.panel ? title : `${title} · ${name}`
@@ -1002,6 +1076,8 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     const label = state ? `${accessibleTitle} · ${t(statusLabels[state])}` : accessibleTitle
     return (
       <div className={css.item} role="presentation" key={tab.id} style={groupStyle}
+        ref={node => { if (node) node.inert = motion === 'out' }}
+        data-group-motion={motion} aria-hidden={motion === 'out' || undefined}
         data-grouped={Boolean(tab.workspaceId) || undefined}
         data-tab-workspace={tab.panel ? undefined : tab.workspaceId}
         data-tab-panel={tab.panel?.id}
@@ -1017,12 +1093,12 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       >
         {active && <TabSurface grouped={Boolean(tab.workspaceId)} />}
         <button
-          ref={node => { if (node) tabButtons.current.set(tab.id, node); else tabButtons.current.delete(tab.id) }}
+          ref={node => { if (node && index >= 0) tabButtons.current.set(tab.id, node); else tabButtons.current.delete(tab.id) }}
           className={css.tab} type="button" role="tab" aria-selected={active}
           data-dsh-tab-bar="tab" data-session-id={tab.panel ? undefined : tab.id} data-panel-id={tab.panel?.id}
           tabIndex={tab.id === focusable ? 0 : -1} title={tab.panel ? title : undefined} aria-label={label}
           aria-description={tab.id === hintedTab?.id ? hintActivity : undefined}
-          aria-posinset={creatingWorkspace == null ? index + 1 : undefined} aria-setsize={creatingWorkspace == null ? visibleTabs.length : undefined}
+          aria-posinset={creatingWorkspace == null && index >= 0 ? index + 1 : undefined} aria-setsize={creatingWorkspace == null ? visibleTabs.length : undefined}
           aria-keyshortcuts="Delete Control+ArrowLeft Control+ArrowRight Control+Shift+PageUp Control+Shift+PageDown"
           {...details}
           onPointerDown={event => { hideHint(); startDrag(event, tab) }}
@@ -1073,7 +1149,10 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       onKeyDownCapture={releaseCloseWidth}
     >
       <div ref={scroller} className={css.list} role="tablist" aria-label={t('tabs.label')}
-        style={heldGroupWidth !== null ? { '--tabs-group-flex': `0 0 ${heldGroupWidth}` } as CSSProperties : undefined}
+        style={heldGroupWidth !== null ? {
+          '--tabs-group-flex': `0 0 ${heldGroupWidth}`,
+          '--tabs-fold-width': heldGroupWidth === 'auto' ? undefined : heldGroupWidth,
+        } as CSSProperties : undefined}
         onBlur={event => {
           // Coming back into the strip lands on the selected tab again.
           if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setFocusedId(null)
@@ -1084,6 +1163,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           const name = workspaceName(workspaceId)
           const workspace = workspacesById.get(workspaceId)
           const groupStyle = workspaceId ? workspaceStyle(workspaceId) : undefined
+          const creationMotion = groupMotion(workspaceId, isCreatingTabSelected)
           return <Fragment key={workspaceId}>
             {workspaceId && <div className={css.groupControls} style={groupStyle} role="presentation" data-workspace-id={workspaceId}>
               <WorkspaceGroup workspaceId={workspaceId} name={name} path={workspace?.path} openTabs={members}
@@ -1091,12 +1171,13 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
                 contextMenu={contextMenu} isContextMenuOpen={menuBridge.isOpen}
                 collapsed={collapsed.has(workspaceId)} activeId={selectedTabId === sessionId ? sessionId : null}
                 previewOpen={previewWorkspaceId === workspaceId} setPreviewOpen={setPreviewWorkspaceId}
-                controller={controller} t={t} onOpen={open} onCreate={create}
-                onToggle={event => toggleGroup(workspaceId, event)} />
+                controller={controller} t={t} onOpen={open} onCreate={create} onCloseGroup={closeGroup}
+                onHover={holdGroupWidth} onToggle={event => toggleGroup(workspaceId, event)} />
             </div>}
             {members.map(tab => renderTab(tab, name, groupStyle))}
-            {creatingWorkspace === workspaceId && (isCreatingTabSelected || !collapsed.has(workspaceId)) &&
+            {creatingWorkspace === workspaceId && (isCreatingTabSelected || !collapsed.has(workspaceId) || creationMotion === 'out') &&
               <div ref={creatingTab} className={css.item} style={groupStyle} role="presentation"
+                data-group-motion={creationMotion} aria-hidden={creationMotion === 'out' || undefined}
                 data-dsh-tab-bar="creating" data-grouped={Boolean(workspaceId) || undefined} data-active={isCreatingTabSelected || undefined}>
                 {isCreatingTabSelected && <TabSurface grouped={Boolean(workspaceId)} />}
                 <span className={css.tab} role="tab" aria-selected={isCreatingTabSelected} aria-disabled="true" aria-busy="true">

@@ -73,6 +73,8 @@ export interface TabController {
     refresh(id: string): Promise<void>;
     close(id: string): void;
     closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>;
+    /** Close the workspace's open tabs, including those hidden by its collapsed header. */
+    closeGroupAfterPaint(workspaceId: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>;
     /** Close every tab after `id` in strip order, or only those in its own group. */
     closeToRight(id: string, sameGroup: boolean): void;
     closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>;

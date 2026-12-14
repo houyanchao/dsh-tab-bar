@@ -261,6 +261,9 @@ export function startTabPointerDrag(
       finish(false)
       return false
     }
+    // Hide hover actions before measuring the slots. Their exit animation
+    // would otherwise resize the row and cancel the drag.
+    list.dataset.reordering = ''
     const rail = list.getBoundingClientRect()
     viewportWidth = list.clientWidth
     maxScroll = Math.max(0, list.scrollWidth - viewportWidth)
@@ -277,7 +280,6 @@ export function startTabPointerDrag(
       left, width, landing: index > from ? left + width - sourceWidth : left,
     }))
     grabbing = true
-    list.dataset.reordering = ''
     item.dataset.dragging = ''
     previousTime = performance.now()
     try { item.setPointerCapture(pointer) } catch {

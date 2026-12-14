@@ -725,6 +725,58 @@ for (const modern of [false, true]) {
     c.dispose()
   })
 
+  test(version + ' closes a collapsed workspace in one edit and skips other collapsed groups when selecting a neighbor', async t => {
+    const h = projectWindow(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    for (const id of ['api', 'chart', 'loose', 'home']) c.open(id)
+    c.toggleGroup('site')
+    c.toggleGroup('board')
+    const open = t.mock.method(h.ctx.uiWorkspace, 'openSession')
+    const paint = Promise.withResolvers()
+    const close = c.closeGroupAfterPaint('site', () => paint.promise)
+    assert.deepEqual(ids(c), ['chart', 'loose'])
+    assert.equal(c.getSnapshot().activeId, 'loose')
+    assert.equal(open.mock.callCount(), 0)
+    paint.resolve()
+    await close
+    assert.deepEqual(open.mock.calls.map(call => call.arguments), [['loose']])
+    assert.deepEqual(JSON.parse(h.data.get('dsh-tab-bar.window.v1')).ids, ['chart', 'loose'])
+    assert.equal(c.getSnapshot().workspaceColorSlots.has('site'), false)
+    assert.deepEqual(c.getWorkspaceSessions('site').map(row => row.id).sort(), ['api', 'home'])
+  })
+
+  test(version + ' closing a background workspace preserves selection and ignores missing or ungrouped targets', async t => {
+    const h = projectWindow(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    for (const id of ['loose', 'home', 'api', 'chart']) c.open(id)
+    const open = t.mock.method(h.ctx.uiWorkspace, 'openSession')
+    await c.closeGroupAfterPaint('site', flush)
+    for (const id of ['', 'missing', 'site']) await c.closeGroupAfterPaint(id, assert.fail)
+    assert.deepEqual(ids(c), ['chart', 'loose'])
+    assert.equal(c.getSnapshot().activeId, 'chart')
+    assert.equal(open.mock.callCount(), 0)
+  })
+
+  test(version + ' closing the final workspace keeps the selected tool panel or opens the empty page', async t => {
+    const h = host(modern)
+    const navigation = cachedNavigation()
+    navigation.set([{ id: 'market' }, { id: 'settings' }])
+    const c = mount(h, navigation)
+    t.after(() => c.dispose())
+    for (const panel of ['settings', null]) {
+      c.open('a')
+      c.open('b')
+      h.ctx.layout.selectPanel(panel)
+      const close = c.closeGroupAfterPaint('project', flush, panel)
+      assert.equal(c.getSnapshot().pendingPanelId, panel)
+      await close
+      assert.deepEqual(ids(c), [])
+      assert.equal(h.panel.getSnapshot().activePanelId, panel ?? EMPTY_PANEL_ID)
+    }
+  })
+
   test(version + ' closing the last session selects the first remaining navigation tab', async t => {
     const h = host(modern)
     const navigation = cachedNavigation()
@@ -2115,6 +2167,35 @@ test('keeps new tabs available while restoring and releases cached tabs if works
   await flush()
   assert.equal(c.getSnapshot().restoringTabIds, null)
   c.dispose()
+})
+
+test('a failed workspace close restores all its tabs, selection and color together', async t => {
+  const h = projectWindow(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  for (const id of ['api', 'chart', 'home']) c.open(id)
+  const before = c.getSnapshot()
+  h.ctx.uiWorkspace.openSession = () => { throw new Error('could not navigate') }
+  await assert.rejects(c.closeGroupAfterPaint('site', flush), /could not navigate/)
+  assert.deepEqual(c.getSnapshot().tabs, before.tabs)
+  assert.equal(c.getSnapshot().activeId, before.activeId)
+  assert.deepEqual(c.getSnapshot().workspaceColorSlots, before.workspaceColorSlots)
+})
+
+test('closing a workspace preserves cached tabs from that workspace still being restored', async t => {
+  const h = host(false, ['cached', 'fresh'])
+  h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['cached'] }))
+  const ready = h.list.getSnapshot()
+  h.list.set({ ...ready, phase: 'pending', byId: { fresh: ready.byId.fresh } })
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('fresh')
+  assert.deepEqual(c.getSnapshot().restoringTabIds, new Set(['cached']))
+  await c.closeGroupAfterPaint('project', flush)
+  assert.equal(c.getSnapshot().activeId, null)
+  h.list.set(ready)
+  await flush()
+  assert.deepEqual(ids(c), ['cached'])
 })
 
 test('closing active tabs during restore focuses only visible neighbors and preserves unloaded sessions', async t => {

@@ -7,6 +7,7 @@ export declare const zh: {
     readonly 'workspace.ungrouped': "未分组";
     readonly 'group.collapse': "收起「{name}」";
     readonly 'group.expand': "展开「{name}」（{count} 个标签页）";
+    readonly 'group.close': "关闭「{name}」的全部标签页（{count}）";
     readonly 'group.title': "工作区：{name}";
     readonly 'group.empty': "暂无会话";
     readonly 'menu.closeRight': "关闭右侧所有标签";
