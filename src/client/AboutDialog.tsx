@@ -9,7 +9,6 @@ import css from './about.module.css'
 import tabs from './tabs.module.css'
 
 const AUTHOR_URL = 'https://github.com/houyanchao/'
-const PLUGIN_INFO = `DeepSeek Harness 插件：${NS}`
 const REPOSITORY_PATH = 'houyanchao/dsh-tab-bar'
 const REPOSITORY = 'https://github.com/' + REPOSITORY_PATH
 const TIMELINE_GUIDE = AUTHOR_URL + TIMELINE_PACKAGE + '#-安装'
@@ -122,6 +121,7 @@ export function AboutButton({ t, hint, hideHint, installer }: {
   const [shareResult, setShareResult] = useState<'copied' | 'failed' | null>(null)
   const title = useId()
   const description = useId()
+  const shareText = t('about.shareText')
 
   useEffect(() => {
     if (shareResult !== 'copied') return
@@ -131,7 +131,7 @@ export function AboutButton({ t, hint, hideHint, installer }: {
 
   async function copyPluginInfo() {
     const request = ++copyRequest.current
-    const copied = await writeClipboard(PLUGIN_INFO)
+    const copied = await writeClipboard(shareText)
     if (request !== copyRequest.current) return
     if (!copied && scrollArea.current) scrollArea.current.scrollTop = 0
     setShareResult(copied ? 'copied' : 'failed')
@@ -174,7 +174,7 @@ export function AboutButton({ t, hint, hideHint, installer }: {
             <span className={css.packageName}>{NS}</span>
           </div>
           <button type="button" className={`${css.pluginAction} ${css.feedbackAction} ${css.share}`}
-            title={t('about.shareHint', { info: PLUGIN_INFO })} aria-live="polite"
+            title={t('about.shareHint', { info: shareText })} aria-live="polite"
             data-copied={shareResult === 'copied'} onClick={() => { void copyPluginInfo() }}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -193,7 +193,7 @@ export function AboutButton({ t, hint, hideHint, installer }: {
         <div className={css.scrollArea} ref={scrollArea}>
           {shareResult === 'failed' && <div className={css.copyFallback} role="alert">
             {t('about.copyFailed')}
-            <span>{PLUGIN_INFO}</span>
+            <span>{shareText}</span>
           </div>}
           <AboutContent t={t} descriptionId={description} installer={installer} />
         </div>
