@@ -229,6 +229,35 @@
   color: var(--about-text);
 }
 
+.share {
+  min-inline-size: 86px;
+  gap: 5px;
+}
+
+.share svg { inline-size: 15px; }
+
+.share[data-copied="true"] {
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #238751) 60%, var(--about-text));
+  border-color: color-mix(in srgb, currentColor 30%, transparent);
+}
+
+.copyFallback {
+  margin: 0 var(--about-gutter) 12px;
+  color: var(--about-muted);
+  font-size: 13px;
+}
+
+.copyFallback span {
+  display: block;
+  margin-top: 4px;
+  padding: 8px var(--about-inset);
+  border-radius: 8px;
+  background: var(--about-soft);
+  color: var(--about-text);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 .pluginAction:disabled {
   border-color: transparent;
   background: var(--about-soft);
@@ -258,6 +287,18 @@
 
 @container (max-width: 370px) {
   .pluginRow { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 380px) {
+  .header { gap: 6px; }
+  .header h2 { font-size: 18px; }
+  .share { min-inline-size: 80px; padding-inline: 6px; }
+}
+
+@media (max-width: 345px) {
+  .header { gap: 4px; }
+  .mark { inline-size: 32px; block-size: 32px; }
+  .header h2 { font-size: 16px; }
 }
 
 @media (prefers-reduced-motion: no-preference) {

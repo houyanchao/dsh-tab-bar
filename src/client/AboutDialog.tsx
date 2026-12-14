@@ -1,13 +1,15 @@
-import { useId, useRef, useSyncExternalStore, type DOMAttributes, type MouseEvent } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type DOMAttributes, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
+import { writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import tabMark from '../../docs/tab-mark-blue-white.png'
-import type { TabKey } from './locales.ts'
+import { NS, type TabKey } from './locales.ts'
 import { TIMELINE_PACKAGE, type TimelineInstaller } from './timelineInstaller.ts'
 import css from './about.module.css'
 import tabs from './tabs.module.css'
 
 const AUTHOR_URL = 'https://github.com/houyanchao/'
+const PLUGIN_INFO = `DeepSeek Harness 插件：${NS}`
 const REPOSITORY_PATH = 'houyanchao/dsh-tab-bar'
 const REPOSITORY = 'https://github.com/' + REPOSITORY_PATH
 const TIMELINE_GUIDE = AUTHOR_URL + TIMELINE_PACKAGE + '#-安装'
@@ -116,8 +118,24 @@ export function AboutButton({ t, hint, hideHint, installer }: {
   const dialog = useRef<HTMLDialogElement>(null)
   const scrollArea = useRef<HTMLDivElement>(null)
   const downOnBackdrop = useRef(false)
+  const copyRequest = useRef(0)
+  const [shareResult, setShareResult] = useState<'copied' | 'failed' | null>(null)
   const title = useId()
   const description = useId()
+
+  useEffect(() => {
+    if (shareResult !== 'copied') return
+    const timer = window.setTimeout(() => setShareResult(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [shareResult])
+
+  async function copyPluginInfo() {
+    const request = ++copyRequest.current
+    const copied = await writeClipboard(PLUGIN_INFO)
+    if (request !== copyRequest.current) return
+    if (!copied && scrollArea.current) scrollArea.current.scrollTop = 0
+    setShareResult(copied ? 'copied' : 'failed')
+  }
 
   return <>
     <button ref={trigger} className={tabs.about} type="button" data-dsh-tab-bar="about"
@@ -136,7 +154,11 @@ export function AboutButton({ t, hint, hideHint, installer }: {
     {createPortal(
       <dialog ref={dialog} className={css.dialog} data-dsh-tab-bar="about-dialog"
         aria-labelledby={title} aria-describedby={description}
-        onClose={() => trigger.current?.focus({ preventScroll: true })}
+        onClose={() => {
+          copyRequest.current++
+          setShareResult(null)
+          trigger.current?.focus({ preventScroll: true })
+        }}
         onPointerDown={event => { downOnBackdrop.current = isBackdrop(event) }}
         onPointerCancel={() => { downOnBackdrop.current = false }}
         onClick={event => {
@@ -149,8 +171,19 @@ export function AboutButton({ t, hint, hideHint, installer }: {
           <img className={css.mark} src={tabMark} alt="" width={40} height={40} />
           <div className={css.titles}>
             <h2 id={title}>{t('about.title')}</h2>
-            <span className={css.packageName}>dsh-tab-bar</span>
+            <span className={css.packageName}>{NS}</span>
           </div>
+          <button type="button" className={`${css.pluginAction} ${css.feedbackAction} ${css.share}`}
+            title={t('about.shareHint', { info: PLUGIN_INFO })} aria-live="polite"
+            data-copied={shareResult === 'copied'} onClick={() => { void copyPluginInfo() }}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              {shareResult === 'copied'
+                ? <path d="m2.5 8.5 3.5 3.5 7.5-8" />
+                : <path d="M8 10V1.5m-3 3 3-3 3 3M4.5 7H3a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1.5" />}
+            </svg>
+            {t(shareResult === 'copied' ? 'about.copied' : 'about.share')}
+          </button>
           <button className={css.close} type="button" aria-label={t('about.close')} title={t('about.close')}
             onClick={() => dialog.current?.close()}
           >
@@ -158,6 +191,10 @@ export function AboutButton({ t, hint, hideHint, installer }: {
           </button>
         </header>
         <div className={css.scrollArea} ref={scrollArea}>
+          {shareResult === 'failed' && <div className={css.copyFallback} role="alert">
+            {t('about.copyFailed')}
+            <span>{PLUGIN_INFO}</span>
+          </div>}
           <AboutContent t={t} descriptionId={description} installer={installer} />
         </div>
       </dialog>,
