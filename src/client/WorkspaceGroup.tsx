@@ -253,7 +253,7 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
   function leave() {
     window.clearTimeout(timer.current)
     if (previewOpen && !panel.current?.contains(document.activeElement)) {
-      timer.current = window.setTimeout(dismiss, 180)
+      timer.current = window.setTimeout(dismiss, 160)
     }
   }
 
@@ -316,7 +316,7 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
         onPointerEnter={event => {
           window.clearTimeout(timer.current)
           if (event.pointerType === 'mouse' && !event.buttons && !previewOpen) {
-            timer.current = window.setTimeout(() => show(false), 350)
+            timer.current = window.setTimeout(() => show(false), 320)
           }
         }}
         onPointerLeave={leave} onPointerDown={dismiss}

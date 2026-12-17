@@ -391,7 +391,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     }
   }, [hideHint])
 
-  function hintProps(content: HintContent, hoverDelay = 500): DOMAttributes<HTMLButtonElement> {
+  function hintProps(content: HintContent, hoverDelay = 450): DOMAttributes<HTMLButtonElement> {
     return {
       onPointerEnter(event) {
         if (event.pointerType === 'mouse' && !event.buttons) showHint(event.currentTarget, content, hoverDelay)
