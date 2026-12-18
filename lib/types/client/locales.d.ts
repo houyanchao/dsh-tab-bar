@@ -39,7 +39,8 @@ export declare const zh: {
     readonly 'about.close': "关闭介绍";
     readonly 'about.github': "GitHub 开源";
     readonly 'about.feedback': "反馈";
-    readonly 'about.star': "给个Star🌟";
+    readonly 'about.star': "Star";
+    readonly 'about.starHint': "如果 dsh-tab-bar 对你有用，\n欢迎在 GitHub 上点个 Star，让更多人看到它。";
     readonly 'about.authorPlugins': "作者的其他插件";
     readonly 'about.pluginGuide': "安装说明";
     readonly 'about.pluginActionLabel': "{name} · {action}";

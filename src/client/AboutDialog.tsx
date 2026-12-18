@@ -79,14 +79,16 @@ function AboutContent({ t, descriptionId, installer }: {
         </svg>
         {t('about.github')}
       </a>
-      <div className={css.repositoryActions}>
-        <a className={`${css.pluginAction} ${css.feedbackAction}`} href={`${REPOSITORY}/issues/new`} target="_blank" rel="noopener noreferrer">
-          {t('about.feedback')} <ExternalArrow />
-        </a>
-        <a className={css.pluginAction} href={REPOSITORY} target="_blank" rel="noopener noreferrer" aria-label={`${t('about.star')} ${REPOSITORY_PATH}`}>
-          {t('about.star')}
-        </a>
-      </div>
+      <a className={css.feedbackLink} href={`${REPOSITORY}/issues/new`} target="_blank" rel="noopener noreferrer">
+        {t('about.feedback')} <ExternalArrow />
+      </a>
+      <a className={`${css.pluginAction} ${css.starAction}`} href={REPOSITORY} target="_blank" rel="noopener noreferrer" aria-label={`${t('about.star')} ${REPOSITORY_PATH}`}>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="currentColor" d="M12 2.5 15 8.7 21.8 9.7 16.9 14.5 18 21.2 12 18 6 21.2 7.1 14.5 2.2 9.7 9 8.7Z" />
+        </svg>
+        {t('about.star')}
+      </a>
+      <p className={css.starHint}>{t('about.starHint')}</p>
     </div>
     <section className={css.recommend} aria-labelledby={pluginsHeading}>
       <h3 id={pluginsHeading}>{t('about.authorPlugins')}</h3>
@@ -173,7 +175,7 @@ export function AboutButton({ t, hint, hideHint, installer }: {
             <h2 id={title}>{t('about.title')}</h2>
             <span className={css.packageName}>{NS}</span>
           </div>
-          <button type="button" className={`${css.pluginAction} ${css.feedbackAction} ${css.share}`}
+          <button type="button" className={`${css.pluginAction} ${css.share}`}
             title={t('about.shareHint', { info: shareText })} aria-live="polite"
             data-copied={shareResult === 'copied'} onClick={() => { void copyPluginInfo() }}
           >

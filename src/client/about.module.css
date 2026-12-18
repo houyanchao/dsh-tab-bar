@@ -94,7 +94,10 @@
   overscroll-behavior: contain;
 }
 
-.content { padding: 0 var(--about-gutter) 18px; }
+.content {
+  container-type: inline-size;
+  padding: 0 var(--about-gutter) 18px;
+}
 
 .intro, .pluginRow p {
   overflow-wrap: anywhere;
@@ -110,64 +113,74 @@
   text-wrap: balance;
 }
 
-.recommend h3, .pluginRow strong {
+.recommend h3, .pluginRow strong, .repositoryTitle {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
   line-height: 1.4;
 }
 
-.pluginRow p {
-  margin: 4px 0 0;
+.pluginRow p, .starHint {
   color: var(--about-muted);
   font-size: 13px;
   line-height: 1.55;
+}
+
+.pluginRow p {
+  margin: 4px 0 0;
   text-wrap: pretty;
 }
 
-.repository, .pluginAction {
-  color: var(--about-text);
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.4;
-  text-decoration: none;
+.repository, .pluginList {
+  border: 1px solid var(--about-edge);
+  border-radius: 12px;
 }
 
 .repository {
-  box-sizing: border-box;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
   align-items: center;
-  gap: 6px 10px;
-  min-block-size: 40px;
-  margin-block: 5px 9px;
-  padding: 6px var(--about-inset);
-  border-radius: 8px;
-  background: var(--about-hover);
+  gap: 4px 10px;
+  margin-block-end: 9px;
+  padding: var(--about-inset);
 }
 
-.repoIcon {
-  inline-size: 18px;
-  flex: none;
-  color: var(--about-muted);
-}
-
-.repositoryTitle {
+.repositoryTitle, .feedbackLink {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  min-block-size: 32px;
+  gap: 6px;
   border-radius: 4px;
-  color: inherit;
-  font-weight: 600;
+  color: var(--about-text);
   text-decoration: none;
 }
 
-.repositoryActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.repoIcon {
+  inline-size: 17px;
+  flex: none;
+}
+
+.feedbackLink {
+  justify-self: start;
+  gap: 2px;
+  color: var(--about-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.feedbackLink::before {
+  content: '';
+  block-size: 1em;
+  margin-inline-end: 8px;
+  border-inline-start: 1px solid var(--about-edge);
+}
+
+.starHint {
+  grid-column: 1 / 3;
+  margin: 0;
+  white-space: pre-line;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .arrow {
@@ -176,16 +189,11 @@
   color: var(--about-muted);
 }
 
-.recommend {
-  container-type: inline-size;
-  padding-block-start: 12px;
-}
+.recommend { padding-block-start: 12px; }
 
 .pluginList {
   margin: 9px 0 0;
   padding-inline: var(--about-inset);
-  border: 1px solid var(--about-edge);
-  border-radius: 12px;
   list-style: none;
 }
 
@@ -218,20 +226,34 @@
   background: var(--dsw-static-neutral-bluish-1000, #0f1115);
   color: #fff;
   font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
 }
 
 .pluginAction .arrow { color: currentColor; }
 
-.feedbackAction {
-  background: transparent;
-  color: var(--about-text);
+.starAction {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  gap: 6px;
+  padding-inline: 12px;
+  font-weight: 600;
+}
+
+.starAction svg {
+  inline-size: 15px;
+  color: var(--dsw-static-amber-400, #fbbf24);
 }
 
 .share {
   min-inline-size: 86px;
   gap: 5px;
+  background: transparent;
+  color: var(--about-text);
 }
 
 .share svg { inline-size: 15px; }
@@ -272,7 +294,7 @@
 
 .installError a { color: inherit; }
 
-.close:focus-visible, .repositoryTitle:focus-visible, .pluginAction:focus-visible {
+.close:focus-visible, .repository a:focus-visible, .pluginAction:focus-visible {
   outline: 2px solid var(--about-focus);
   outline-offset: 2px;
 }
@@ -280,13 +302,25 @@
 @media (hover: hover) {
   .close:hover { background: var(--about-hover); }
 
-  .repositoryTitle:hover { text-decoration: underline; }
+  .repositoryTitle:hover, .feedbackLink:hover { text-decoration: underline; }
   .pluginAction:where(:not(:disabled)):hover { background: var(--dsw-static-neutral-bluish-850, #2c2c2e); }
-  .feedbackAction:hover { background: var(--about-hover); }
+  .share:hover { background: var(--about-hover); }
+}
+
+@container (max-width: 390px) {
+  .starAction { grid-row: 1; }
+  .starHint { grid-column: 1 / -1; }
 }
 
 @container (max-width: 370px) {
   .pluginRow { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container (max-width: 300px) {
+  .repository { column-gap: 6px; }
+  .feedbackLink::before { margin-inline-end: 4px; }
+  .starAction { padding-inline: 9px; }
+  .starHint { white-space: normal; }
 }
 
 @media (max-width: 380px) {
