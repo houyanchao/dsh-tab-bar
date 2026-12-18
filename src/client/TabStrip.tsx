@@ -11,6 +11,7 @@ import type { TimelineInstaller } from './timelineInstaller.ts'
 import { npmPluginUrl, type PluginUpdateStore } from './updates.ts'
 import { TabSurface } from './TabSurface.tsx'
 import { afterPaint } from './afterPaint.ts'
+import { useDsBotSurface } from './dsBotSurface.ts'
 import { FadingLabel } from './FadingLabel.tsx'
 import { WorkspaceGroup, type WorkspaceContextMenu } from './WorkspaceGroup.tsx'
 import { animateTabLanding, sidebarWorkspaceDrop, startTabPointerDrag } from './tabDrag.ts'
@@ -227,6 +228,7 @@ export interface TabStripProps extends Pick<PropsRuntime<'shell.overlay'>, 'useP
 const noContextMenu = () => undefined
 
 export function TabStrip({ controller, menu, installer, updates, navigation, t, workspaceText, usePanelInfo, useContextMenu = noContextMenu }: TabStripProps) {
+  const dsBotSurface = useDsBotSurface()
   const contextMenu = useContextMenu()
   const panelId = usePanelInfo(panel => panel.activePanelId)
   // A pending action can fail after its last tab (and OpenTabStrip) has disappeared.
@@ -249,6 +251,7 @@ export function TabStrip({ controller, menu, installer, updates, navigation, t, 
   const visiblePanels = useMemo(() => restoringPanelIds
     ? panelTabs.filter(tab => !restoringPanelIds.has(tab.id))
     : panelTabs, [panelTabs, restoringPanelIds])
+  if (dsBotSurface) return null
   if ((!snapshot.restoringTabIds && !snapshot.tabs.length && !panelTabs.length && snapshot.creatingWorkspace == null && !snapshot.closingLastTab) || (navigationPage && !activePanel)) {
     return error && createPortal(<span className={css.error} role="alert" data-dsh-tab-bar="error">{t(error)}</span>, document.body)
   }
