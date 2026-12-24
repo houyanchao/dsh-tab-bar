@@ -5,12 +5,13 @@ import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionTab, TabController } from './controller.ts'
 import type { TabKey } from './locales.ts'
+import { hiddenTaskGroup, taskDotStates, taskGroup, taskLabels } from './taskGroups.ts'
 import { resolveWorkspaceIcons } from './workspaceIcons.ts'
 import { FadingLabel } from './FadingLabel.tsx'
 import tabs from './tabs.module.css'
 import css from './workspaceGroup.module.css'
 
-const { Menu } = primitives
+const { Menu, StateDot } = primitives
 const { PlusIcon, ReferenceIcon } = resolveWorkspaceIcons(primitives)
 const windowSize = 40
 const overscan = 8
@@ -65,13 +66,19 @@ Pick<WorkspaceGroupProps, 'controller' | 'workspaceId' | 'openTabs' | 'activeId'
   if (focusedIndex >= start + windowSize) visibleIndices.push(focusedIndex)
   const openIds = useMemo(() => new Set(openTabs.map(tab => tab.id)), [openTabs])
   const items: MenuEntry[] = visibleIndices.map(index => {
-    const { id, title } = sessions[index]!
+    const { id, title, state } = sessions[index]!
     const label = title || t('tab.untitled')
+    const status = state && t(taskLabels[state])
+    const group = state && taskGroup(state)
     const tone = openIds.has(id) ? css.openSession : css.closedSession
     return {
-      id, icon: <ReferenceIcon kind="session" size={16} className={tone} />,
-      label: <span className={tone} data-dsh-tab-bar="workspace-session" data-session-id={id} data-history-index={index} title={label}
-        aria-current={activeId === id ? 'true' : undefined}>{label}</span>,
+      id, icon: group ? <StateDot state={taskDotStates[group]} />
+        : <ReferenceIcon kind="session" size={16} className={tone} />,
+      label: <span className={css.session} data-dsh-tab-bar="workspace-session" data-session-id={id} data-history-index={index}
+        title={status ? label + ' · ' + status : label} aria-current={activeId === id ? 'true' : undefined}>
+        <span className={tone}>{label}</span>
+        {status && <span className={css.state} data-task-group={group}>{status}</span>}
+      </span>,
     }
   })
   if (!items.length) items.push({ type: 'label', id: 'empty', text: t('group.empty') })
@@ -152,6 +159,7 @@ Pick<WorkspaceGroupProps, 'controller' | 'workspaceId' | 'openTabs' | 'activeId'
 export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, creating, controller, t, previewOpen,
   setPreviewOpen, onHover, onToggle, onCloseGroup, onOpen, onCreate }: WorkspaceGroupProps) {
   const count = openTabs.length
+  const hiddenGroup = collapsed ? hiddenTaskGroup(openTabs, activeId) : undefined
   const [hovered, setHovered] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
   const closeReadyAt = useRef(0)
@@ -310,7 +318,8 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
       }}
       onPointerLeave={() => setHovered(false)}>
       <button ref={anchor} className={tabs.groupHeader} type="button" data-dsh-tab-bar="group"
-        aria-expanded={previewOpen} aria-label={action} aria-haspopup="dialog" aria-controls={previewOpen ? panelId : undefined}
+        aria-expanded={previewOpen} aria-label={hiddenGroup ? action + ' · ' + t(`tasks.${hiddenGroup}`) : action}
+        aria-haspopup="dialog" aria-controls={previewOpen ? panelId : undefined}
         aria-keyshortcuts={hasContextMenu ? 'ArrowDown Shift+F10 ContextMenu' : 'ArrowDown'}
         {...triggerProps}
         onPointerEnter={event => {
@@ -323,7 +332,12 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
         onClick={event => { dismiss(); onToggle(event) }}>
         <FadingLabel className={tabs.groupName}>{name}</FadingLabel>
         <span className={tabs.countSlot} aria-hidden="true" data-visible={collapsed || undefined}>
-          <span className={tabs.groupCount} data-group-count={collapsed ? '' : undefined}>{count}</span>
+          <span className={tabs.groupCount} data-group-count={collapsed ? '' : undefined}>
+            {count}
+            {hiddenGroup && <span className={css.marker} data-task-group={hiddenGroup}>
+              <StateDot state={taskDotStates[hiddenGroup]} size={hiddenGroup === 'running' ? 12 : undefined} />
+            </span>}
+          </span>
         </span>
       </button>
       {count > 0 && <span className={tabs.groupCloseSlot} data-visible={hovered || undefined}>

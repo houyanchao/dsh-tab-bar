@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { unrun } from 'unrun'
 import { createTabController, EMPTY_PANEL_ID } from '../src/client/controller.ts'
+import { groupTasks, tabState } from '../src/client/taskGroups.ts'
 
 const { module: { createNavigationTabs } } = await unrun({
   path: new URL('../src/client/navigationTabs.tsx', import.meta.url),
@@ -1343,6 +1344,145 @@ test('closing the active tab skips a neighbor that the sidebar just archived', (
   c.dispose()
 })
 
+for (const modern of [false, true]) {
+  test((modern ? 'shared' : 'legacy') + ' keeps a completion unread behind non-conversation panels until the chat is visible', async t => {
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    const status = store(new Map())
+    if (modern) t.after(c.followStatus(status))
+    const setRunning = async running => {
+      h.row('a', { running })
+      status.set(new Map([['a', { running, completionUnread: false }]]))
+      await flush()
+    }
+    const tab = () => c.getSnapshot().tabs.find(tab => tab.id === 'a')
+    c.open('b')
+    c.open('a')
+    await setRunning(true)
+    h.ctx.layout.selectPanel('plugins')
+    await flush()
+    assert.equal(c.getSnapshot().activeId, 'a')
+    assert.equal(tabState(tab()), 'running')
+    await setRunning(false)
+    assert.equal(tabState(tab()), 'done')
+    assert.deepEqual(groupTasks(c.getSnapshot().tabs).done.map(tab => tab.id), ['a'])
+    c.beginPanelNavigation()
+    c.selectPanel('settings')
+    await flush()
+    assert.equal(tab().unread, 'done')
+    await c.openAfterPaint('b', flush)
+    assert.equal(tab().unread, 'done')
+    await c.openAfterPaint('a', flush)
+    assert.equal(tab().unread, undefined)
+
+    // A selected chat that finished in view must not gain a reminder on leaving it.
+    await setRunning(true)
+    await setRunning(false)
+    c.beginPanelNavigation()
+    c.selectPanel('plugins')
+    await flush()
+    assert.equal(tab().unread, undefined)
+    await setRunning(true)
+    await setRunning(false)
+    assert.equal(tab().unread, 'done')
+    c.beginPanelNavigation()
+    c.selectPanel(null)
+    await flush()
+    assert.equal(tab().unread, undefined)
+  })
+}
+
+for (const eventFirst of [true, false]) {
+  test('hidden main chat reports live errors with turn/end ' + (eventFirst ? 'before' : 'after') + ' the idle signal', async t => {
+    const h = host(true)
+    const { targets } = addRefreshTargets(h)
+    const events = store({ change: { kind: 'replace', entries: [] } })
+    targets.get('a').eventSource = events
+    const c = mount(h)
+    t.after(() => c.dispose())
+    const state = (running, pendingInteraction) => new Map([['a', { running, completionUnread: false, pendingInteraction }]])
+    const status = store(state(true))
+    t.after(c.followStatus(status))
+    c.open('a')
+    const tab = () => c.getSnapshot().tabs.find(tab => tab.id === 'a')
+    assert.equal(events.listenerCount(), 0)
+    h.ctx.layout.selectPanel('plugins')
+    await flush()
+    assert.equal(events.listenerCount(), 1)
+    status.set(state(true, { kind: 'approval' }))
+    await flush()
+    assert.equal(tabState(tab()), 'approval')
+    const error = { type: 'turn/end', data: { reason: { kind: 'error' } } }
+    const finish = () => events.set({ change: { kind: 'append', entries: [{ event: error }] } })
+    const idle = () => status.set(state(false))
+    if (eventFirst) finish()
+    else idle()
+    await flush()
+    if (eventFirst) idle()
+    else finish()
+    await flush()
+    assert.equal(tab().unread, 'failed')
+    assert.deepEqual(groupTasks(c.getSnapshot().tabs).failed.map(tab => tab.id), ['a'])
+    status.set(state(true))
+    await flush()
+    assert.equal(tab().unread, undefined)
+    events.set({ change: { kind: 'replace', entries: [{ event: error }] } })
+    idle()
+    await flush()
+    assert.equal(tab().unread, 'done')
+    c.selectPanel(null)
+    await flush()
+    assert.equal(tab().unread, undefined)
+    assert.equal(events.listenerCount(), 0)
+    h.ctx.layout.selectPanel('plugins')
+    await flush()
+    assert.equal(tab().unread, undefined)
+    c.dispose()
+    assert.equal(events.listenerCount(), 0)
+  })
+}
+
+test('a shared reminder after leaving a tool panel hands read control back to the host', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  const status = store(new Map([['a', { running: true, completionUnread: false }]]))
+  t.after(c.followStatus(status))
+  h.ctx.layout.selectPanel('plugins')
+  await flush()
+  status.set(new Map([['a', { running: false, completionUnread: false }]]))
+  await flush()
+  assert.equal(c.getSnapshot().tabs[0].unread, 'done')
+  c.open('b')
+  status.set(new Map([['a', { running: false, completionUnread: true, completionFailed: true }]]))
+  await flush()
+  assert.equal(c.getSnapshot().tabs[0].unread, 'failed')
+  status.set(new Map([['a', { running: false, completionUnread: false }]]))
+  await flush()
+  assert.equal(c.getSnapshot().tabs[0].unread, undefined)
+})
+
+test('panel completion survives refresh and is forgotten on close', async t => {
+  const h = host(true)
+  const c = mount(h)
+  c.open('a')
+  c.open('b')
+  h.row('b', { running: true })
+  h.ctx.layout.selectPanel('plugins')
+  await flush()
+  h.row('b', { running: false })
+  await flush()
+  c.dispose()
+  const again = mount(h)
+  t.after(() => again.dispose())
+  t.after(again.followStatus(store(new Map([['b', { running: false, completionUnread: false }]]))))
+  assert.equal(again.getSnapshot().tabs.find(tab => tab.id === 'b').unread, 'done')
+  again.close('b')
+  assert.equal(JSON.parse(h.data.get('dsh-tab-bar.window.v1')).panelUnread, undefined)
+})
+
 test('a background run that finishes stays unread until its tab is opened, and survives a refresh', async () => {
   const h = host(true)
   const c = mount(h)
@@ -1424,6 +1564,151 @@ test('the host read state replaces the local record while it is followed', async
   assert.equal(status.listenerCount(), 0)
   assert.deepEqual(unread(), [])
   c.dispose()
+})
+
+for (const modern of [false, true]) {
+  test((modern ? 'shared' : 'legacy') + ' task notices report new requests once, including same-kind replacements', async t => {
+    const h = host(modern)
+    const c = mount(h)
+    t.after(() => c.dispose())
+    c.open('a')
+    c.open('b')
+    const batches = []
+    const stop = c.subscribeTaskRequests(ids => batches.push(ids))
+    const state = entries => new Map(entries.map(([id, kind, key]) => {
+      const request = { kind, key }
+      return [id, modern ? { pendingInteraction: request } : request]
+    }))
+    const initial = [['a', 'approval', 'old']]
+    const table = store(state(initial))
+    t.after(modern ? c.followStatus(table) : c.followPendingInteractions(table))
+    const publish = async entries => { table.set(state(entries)); await flush() }
+    await publish(initial)
+    assert.deepEqual(batches, [])
+
+    h.ctx.layout.selectPanel('plugins')
+    await flush()
+    const pair = [['a', 'approval', 'new'], ['b', 'question', 'new']]
+    await publish([...pair, ['c', 'approval', 'closed']])
+    assert.deepEqual(batches, [['a', 'b']])
+    const before = c.getSnapshot()
+    await publish([['a', 'approval', 'replacement'], pair[1]])
+    assert.equal(c.getSnapshot(), before)
+    assert.deepEqual(batches, [['a', 'b'], ['a']])
+    await publish([])
+    await publish(pair)
+    h.row('a', { title: 'A new title' })
+    c.selectPanel(null)
+    await flush()
+    assert.equal(batches.length, 2)
+    await publish([['a', 'plan-review', 'plan']])
+    assert.deepEqual(batches.at(-1), ['a'])
+    assert.equal(batches.length, 3)
+    stop()
+    await publish([['a', 'question', 'after-unsubscribe']])
+    assert.equal(batches.length, 3)
+  })
+}
+
+test('returning to a previously seen request retires the displaced notice, even for the same kind', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  c.open('b')
+  const status = store(new Map())
+  t.after(c.followStatus(status))
+  const changes = []
+  t.after(c.subscribeTaskRequests((arrivals, superseded) => changes.push([arrivals, superseded])))
+  const publish = async (key, kind = 'question') => {
+    status.set(new Map([['a', { pendingInteraction: { key, kind } }]]))
+    await flush()
+  }
+  await publish('q1')
+  for (const [key, kind] of [['approval', 'approval'], ['q2', 'question']]) {
+    await publish(key, kind)
+    await publish('q1')
+    await publish('q1')
+    assert.equal(c.getSnapshot().tabs[0].pendingInteraction, 'question')
+  }
+  const arrival = [['a'], []]
+  const retired = [[], ['a']]
+  assert.deepEqual(changes, [arrival, arrival, retired, arrival, retired])
+})
+
+test('background requests follow the latest selection even when the workspace catalog is unavailable', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  c.open('b')
+  const status = store(new Map())
+  t.after(c.followStatus(status))
+  const batches = []
+  t.after(c.subscribeTaskRequests(ids => batches.push(ids)))
+  h.wsList.set({ ...h.wsList.getSnapshot(), phase: 'pending', state: 'error' })
+  h.open('a')
+  const approval = key => ({ pendingInteraction: { kind: 'approval', key } })
+  status.set(new Map([['a', approval('foreground')], ['b', approval('background')]]))
+  await flush()
+  assert.deepEqual(batches, [['b']])
+  h.open('b')
+  status.set(new Map([['a', approval('replacement')]]))
+  await flush()
+  h.wsList.set({ ...h.wsList.getSnapshot(), phase: 'ready', state: 'ready' })
+  await flush()
+  assert.deepEqual(batches, [['b'], ['a']])
+})
+
+test('reviewing recorded answers does not cover activity or turn a historical session into a task', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  c.open('b')
+  const status = store(new Map())
+  t.after(c.followStatus(status))
+  const review = { kind: 'question', key: 'review', review: [] }
+  status.set(new Map([
+    ['a', { pendingInteraction: review, completionUnread: true }],
+    ['b', { pendingInteraction: { ...review, kind: 'plan-review' }, running: true }],
+    ['c', { pendingInteraction: review, completionUnread: true, completionFailed: true }],
+  ]))
+  await flush()
+  assert.deepEqual(groupTasks(c.getSnapshot().tabs).pending, [])
+  assert.deepEqual(c.getWorkspaceSessions('project').map(row => row.state), ['done', 'running', 'failed'])
+})
+
+test('task notices skip restored, historical and replaced status sources and fall back to kind transitions', async t => {
+  const h = host(true)
+  h.data.set('dsh-tab-bar.window.v1', JSON.stringify({ ids: ['a', 'b'] }))
+  h.list.set({ ...h.list.getSnapshot(), phase: 'loading' })
+  const c = mount(h)
+  t.after(() => c.dispose())
+  const batches = []
+  t.after(c.subscribeTaskRequests(ids => batches.push(ids)))
+  const legacy = store(new Map())
+  t.after(c.followPendingInteractions(legacy))
+  legacy.set(new Map([['a', { kind: 'approval', key: 'restored' }]]))
+  h.list.set({ ...h.list.getSnapshot(), phase: 'ready' })
+  await flush()
+  const status = store(new Map([['a', { pendingInteraction: { kind: 'question', key: 'baseline' } }]]))
+  t.after(c.followStatus(status))
+  const publish = async pendingInteraction => {
+    status.set(new Map([['a', { pendingInteraction }]]))
+    await flush()
+  }
+  await publish({ kind: 'question', key: 'history', review: [] })
+  await publish({ kind: 'plan-review', key: 'continued', getSnapshot: () => ({ state: 'continued' }) })
+  assert.equal(groupTasks(c.getSnapshot().tabs).pending[0]?.id, 'a')
+  await publish({ kind: 'other' })
+  assert.deepEqual(batches, [])
+  await publish({ kind: 'question' })
+  await publish({ kind: 'question' })
+  await publish(undefined)
+  await publish({ kind: 'question' })
+  await publish({ kind: 'approval' })
+  assert.deepEqual(batches, [['a'], ['a'], ['a']])
 })
 
 test('the shared status publishes pending kinds independently of running and unread', async t => {
@@ -2678,10 +2963,15 @@ test('a workspace preview lists its history by recency and follows changes outsi
   const strip = c.getSnapshot()
   h.row('older', { running: true })
   await flush()
-  assert.equal(seen.at(-1), initial)
+  const running = seen.at(-1)
+  assert.notEqual(running, initial)
+  assert.equal(running.at(-1).state, 'running')
+  h.row('archived', { title: 'Excluded from preview' })
+  await flush()
+  assert.equal(seen.at(-1), running)
   h.row('older', { title: 'Edited', updatedAt: 30 })
   await flush()
-  assert.deepEqual(seen.at(-1)[0], { id: 'older', title: 'Edited' })
+  assert.deepEqual(seen.at(-1)[0], { id: 'older', title: 'Edited', state: 'running' })
   h.wsList.set({ ...h.wsList.getSnapshot(), archivedSessionIds: ['archived', 'older'] })
   await flush()
   assert.deepEqual(seen.at(-1).map(row => row.id), ['newer', 'tied'])
@@ -2698,6 +2988,50 @@ test('a workspace preview lists its history by recency and follows changes outsi
   assert.equal(seen.length, count)
   assert.equal(c.getWorkspaceSessions('project')[0].title, 'Updated after dismissal')
   c.dispose()
+})
+
+test('workspace previews follow shared status without opening, retaining or reading closed chats', async t => {
+  const h = host(true, ['a', 'b', 'c', 'd', 'e'])
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  h.list.set({ ...h.list.getSnapshot(), projectionsBySession: {
+    e: { values: { subagentCatalog: [{ id: 'child' }] } },
+  } })
+  const status = store(new Map([
+    ['a', { running: true }],
+    ['b', { pendingInteraction: { kind: 'question' }, running: true }],
+    ['c', { completionUnread: true, completionFailed: true }],
+    ['d', { completionUnread: true }],
+    ['child', { running: true }],
+  ]))
+  t.after(c.followStatus(status))
+  const preview = () => c.getWorkspaceSessions('project')
+  assert.deepEqual(preview().map(row => row.state), ['running', 'question', 'failed', 'done', 'subagent'])
+  const strip = c.getSnapshot()
+  status.set(new Map([...status.getSnapshot(), ['b', { pendingInteraction: { kind: 'approval' } }]]))
+  await flush()
+  assert.equal(preview()[1].state, 'approval')
+  assert.equal(c.getSnapshot(), strip)
+  assert.deepEqual([...h.retainCounts.keys()], ['a'])
+  assert.deepEqual(ids(c), ['a'])
+  h.ctx.layout.selectPanel('plugins')
+  await flush()
+  status.set(new Map([['a', { running: false, completionUnread: false }]]))
+  await flush()
+  assert.deepEqual(preview().map(row => row.state), ['done', undefined, undefined, undefined, undefined])
+})
+
+test('legacy workspace history reflects pending requests and completion flags', async t => {
+  const h = host(false)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  const pending = store(new Map([['b', { kind: 'plan-review' }]]))
+  t.after(c.followPendingInteractions(pending))
+  h.row('c', { completed: true })
+  await flush()
+  assert.deepEqual(c.getWorkspaceSessions('project').map(row => row.state), [undefined, 'plan-review', 'done'])
 })
 
 test('workspace history excludes side conversations but lists their source and ordinary forks', t => {

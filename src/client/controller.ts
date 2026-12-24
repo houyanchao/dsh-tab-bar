@@ -1,5 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { NavigationTabs } from './navigationTabs.tsx'
+import { tabState, type TaskState } from './taskGroups.ts'
 import { workspaceOrderWithPending, workspaceSlots } from './workspaceColor.ts'
 
 export const EMPTY_PANEL_ID = 'dsh-tab-bar-empty'
@@ -8,12 +10,13 @@ const PANEL_RESTORE_WAIT_MS = 500
 const PANEL_CATALOG_WAIT_LIMIT_MS = 3000
 const CREATION_LOADING_DELAY_MS = 200
 
-export interface WorkspaceSession {
-  readonly id: string
-  readonly title: string
+export interface WorkspaceSession extends Pick<SessionTab, 'id' | 'title'> {
+  readonly state?: TaskState
 }
 
-export interface SessionTab extends WorkspaceSession {
+export interface SessionTab {
+  readonly id: string
+  readonly title: string
   readonly running: boolean
   /** The session itself is idle but a subagent is still running. */
   readonly subagentRunning?: boolean
@@ -23,15 +26,24 @@ export interface SessionTab extends WorkspaceSession {
   readonly unread?: 'done' | 'failed'
 }
 
+interface PendingInteraction {
+  readonly kind: string
+  readonly key?: string
+  /** Newer hosts can also publish a restored or read-only question card. */
+  readonly review?: unknown
+  getSnapshot?(): { readonly state?: string }
+}
+
 /** The subset of the 0.2 `uiSession.sessionStatus` table read here. */
 export type SessionStatusSource = Observable<ReadonlyMap<string, {
   readonly running?: boolean
-  readonly pendingInteraction?: { readonly kind: string }
+  readonly pendingInteraction?: PendingInteraction
   readonly completionUnread: boolean
   readonly completionFailed?: boolean
 }>>
 
-type PendingInteractionSource = Observable<ReadonlyMap<string, { readonly kind: string }>>
+type PendingInteractionSource = Observable<ReadonlyMap<string, PendingInteraction>>
+type TaskRequestListener = (arrivals: readonly string[], superseded: readonly string[]) => void
 
 export interface TabWorkspace {
   readonly id: string
@@ -68,6 +80,8 @@ export interface TabSnapshot {
 
 export interface TabController {
   subscribe(notify: () => void): () => void
+  /** New background requests and notices displaced by a previously seen request. */
+  subscribeTaskRequests(notify: TaskRequestListener): () => void
   getSnapshot(): TabSnapshot
   subscribeWorkspaceSessions(notify: () => void): () => void
   getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[]
@@ -196,7 +210,7 @@ interface Host {
     clear?(): void
     create(options: { workspaceId?: string }): Promise<string>
     retain?(id: string, options: { source: string }): SessionReference
-    binding?(id: string): { ctx: Context, session: ScopedSession } | undefined
+    binding?(id: string): { ctx: Context, session: ScopedSession, eventSource?: SessionEventSource } | undefined
     scope?(id: string): Context | undefined
     sessionOf?(scope: Context): ScopedSession | undefined
   }
@@ -228,6 +242,7 @@ interface SavedWindow {
   collapsedWorkspaceIds: string[]
   pendingOwners: Map<string, string>
   unread: Set<string>
+  panelUnread: Map<string, NonNullable<SessionTab['unread']>>
 }
 
 function readWindow(): SavedWindow {
@@ -255,10 +270,18 @@ function readWindow(): SavedWindow {
       }
       const unread = new Set('unread' in value && Array.isArray(value.unread)
         ? value.unread.filter((id): id is string => ids.includes(id)) : [])
-      return { ids, empty: 'empty' in value && value.empty === true, restoreSelection, closedSessionId, recent, collapsedWorkspaceIds, pendingOwners, unread }
+      const panelUnread: SavedWindow['panelUnread'] = new Map()
+      if ('panelUnread' in value && Array.isArray(value.panelUnread)) {
+        for (const entry of value.panelUnread) {
+          if (Array.isArray(entry) && ids.includes(entry[0]) && (entry[1] === 'done' || entry[1] === 'failed')) {
+            panelUnread.set(entry[0], entry[1])
+          }
+        }
+      }
+      return { ids, empty: 'empty' in value && value.empty === true, restoreSelection, closedSessionId, recent, collapsedWorkspaceIds, pendingOwners, unread, panelUnread }
     }
   } catch { /* Local storage may be unavailable. */ }
-  return { ids: [], empty: false, restoreSelection: false, recent: [], collapsedWorkspaceIds: [], pendingOwners: new Map(), unread: new Set() }
+  return { ids: [], empty: false, restoreSelection: false, recent: [], collapsedWorkspaceIds: [], pendingOwners: new Map(), unread: new Set(), panelUnread: new Map() }
 }
 
 function sessionTitle(row: SessionRow | undefined): string {
@@ -315,11 +338,15 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   const conversationService = () => ctx.get ? ctx.get('conversation') as Host['conversation'] : host.conversation
   const saved = readWindow()
   let { ids, empty, restoreSelection, recent, collapsedWorkspaceIds } = saved
-  const { pendingOwners } = saved
+  const { pendingOwners, panelUnread } = saved
+  let coveredWatch: { id: string, source: SessionEventSource, stop(): void } | undefined
   // Hosts without a shared read state: tabs whose run ended while another tab was selected.
   const finishedUnseen = saved.unread
   let statusSource: SessionStatusSource | undefined
   let pendingSource: PendingInteractionSource | undefined
+  let requestSource: SessionStatusSource | PendingInteractionSource | undefined
+  const requestListeners = new Set<TaskRequestListener>()
+  const requestHistory = new Map<string, { current?: { key: string, notified: boolean }, seen: Set<string> }>()
   let hostActive: string | null = null
   let awaitingSelection: { id: string, previous: Set<string | null>, signal: AbortSignal, creation?: number } | undefined
   // A closed session can remain selected behind a panel or an in-flight creation.
@@ -474,6 +501,49 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     return ''
   }
 
+  // Read one consistent batch without retaining or loading history for closed chats.
+  function sessionActivityReader(list: SessionList) {
+    const status = statusSource?.getSnapshot()
+    const legacyParents = list.projectionsBySession ? undefined : legacyRunningParents(list.byId)
+    const pending = status ? undefined : pendingSource?.getSnapshot()
+    return (id: string) => {
+      const hostStatus = status?.get(id)
+      const running = hostStatus?.running ?? list.byId[id]?.running ?? false
+      const subagentRunning = legacyParents?.has(id) ?? list.projectionsBySession?.[id]?.values.subagentCatalog?.some(
+        child => status?.get(child.id)?.running ?? list.byId[child.id]?.running,
+      )
+      const request = hostStatus?.pendingInteraction ?? pending?.get(id)
+      // DSH also publishes read-only cards when reviewing historical answers.
+      const kind = request?.kind
+      const pendingInteraction = kind === 'approval'
+        || ((kind === 'plan-review' || kind === 'question') && request?.review === undefined) ? kind : undefined
+      return { hostStatus, running, subagentRunning, pendingInteraction, request } as const
+    }
+  }
+
+  // A question may reappear after being hidden or displaced by a higher
+  // priority request. Only remember opaque identities for the open tab's lifetime.
+  function recordRequest(id: string, request: PendingInteraction | undefined, canNotify: boolean) {
+    let history = requestHistory.get(id)
+    if (!request) {
+      if (history) history.current = undefined
+      return
+    }
+    if (!history) {
+      history = { seen: new Set() }
+      requestHistory.set(id, history)
+    }
+    const key = request.key === undefined ? request.kind : request.kind + ':' + request.key
+    const previous = history.current
+    if (previous?.key === key) return
+    const fresh = !history.seen.has(key)
+    if (request.key !== undefined) history.seen.add(key)
+    const notified = fresh && canNotify && (request.kind === 'approval' || request.getSnapshot?.().state !== 'continued')
+    history.current = { key, notified }
+    if (notified) return 'arrived'
+    if (previous?.notified) return 'superseded'
+  }
+
   function getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[] {
     const cached = workspaceSessionCache.get(workspaceId)
     if (cached?.revision === catalogRevision) return cached.rows
@@ -485,20 +555,32 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         if (pendingOwner === workspaceId) memberIds.add(id)
       }
     }
-    const { byId } = sessions.list.getSnapshot()
+    const list = sessions.list.getSnapshot()
+    const { byId } = list
     const archived = new Set(work.archivedSessionIds)
-    const openIds = new Set(ids)
+    const open = new Map(snapshot.tabs.map(tab => [tab.id, tab]))
     const members: SessionRow[] = []
     for (const id of memberIds) {
       const row = byId[id]
-      if (row && row.origin !== 'subagent' && row.origin !== 'side' && !archived.has(id) && (!row.blank || openIds.has(id))) {
+      if (row && row.origin !== 'subagent' && row.origin !== 'side' && !archived.has(id) && (!row.blank || open.has(id))) {
         members.push(row)
       }
     }
     members.sort((a, b) => b.updatedAt - a.updatedAt)
-    const rows = members.map(row => ({ id: row.id, title: sessionTitle(row) }))
+    const activity = sessionActivityReader(list)
+    const rows = members.map(row => {
+      const tab = open.get(row.id)
+      let state: TaskState | undefined
+      if (tab) state = tabState(tab)
+      else {
+        const facts = activity(row.id)
+        const unread = facts.hostStatus?.completionUnread ?? (!statusSource && row.completed)
+        state = tabState({ ...facts, unread: unread ? (facts.hostStatus?.completionFailed ? 'failed' : 'done') : undefined })
+      }
+      return { id: row.id, title: sessionTitle(row), ...(state && { state }) }
+    })
     if (cached && rows.length === cached.rows.length && rows.every((row, index) =>
-      row.id === cached.rows[index]?.id && row.title === cached.rows[index]?.title)) {
+      row.id === cached.rows[index]?.id && row.title === cached.rows[index]?.title && row.state === cached.rows[index]?.state)) {
       cached.revision = catalogRevision
       return cached.rows
     }
@@ -508,6 +590,28 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
 
   function activePanel(): string | null | undefined {
     return layout.panelInfo ? layout.panelInfo.getSnapshot().activePanelId : observedPanel
+  }
+
+  // A tool panel keeps the underlying main-view lease. DSH can acknowledge its
+  // result (including failures) without ever showing it. Follow only new turn
+  // boundaries on that binding, never history loaded by a refresh or reconnect.
+  function watchCoveredSession(id: string | null): void {
+    const source = id === null ? undefined : sessions.binding?.(id)?.eventSource
+    if (coveredWatch?.id === id && coveredWatch.source === source) return
+    coveredWatch?.stop()
+    coveredWatch = undefined
+    if (id === null || !source) return
+    const stop = source.subscribe(() => {
+      const { change } = source.getSnapshot()
+      if (change.kind !== 'append' || activePanel() == null) return
+      for (const { event } of change.entries) {
+        if (event.type === 'turn/start') panelUnread.delete(id)
+        else if (event.type === 'turn/end') panelUnread.set(id, event.data.reason.kind === 'error' ? 'failed' : 'done')
+        else continue
+        schedule()
+      }
+    })
+    coveredWatch = { id, source, stop }
   }
 
   function revealedConversation(panel: string | null | undefined): boolean {
@@ -686,28 +790,49 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       }
     }
 
-    const status = statusSource?.getSnapshot()
-    const legacyParents = list.projectionsBySession ? undefined : legacyRunningParents(list.byId)
-    const pending = status ? undefined : pendingSource?.getSnapshot()
-    const wasRunning = new Set(snapshot.tabs.filter(tab => tab.running).map(tab => tab.id))
+    const activity = sessionActivityReader(list)
+    // Initial snapshots are baselines, including when a legacy host attaches
+    // the shared status service later. Request keys never enter saved tabs.
+    const source = statusSource ?? pendingSource
+    const arrivals: string[] = []
+    const superseded: string[] = []
+    const live = list.phase === 'ready' && requestSource === source
+    requestSource = source
+    for (const id of requestHistory.keys()) if (!openIds.has(id)) requestHistory.delete(id)
+    const previousTabs = new Map(snapshot.tabs.map(tab => [tab.id, tab]))
+    const covered = panel != null && panel !== EMPTY_PANEL_ID && selected === hostActive ? selected : null
+    watchCoveredSession(covered)
+    for (const id of panelUnread.keys()) if (!openIds.has(id)) panelUnread.delete(id)
     for (const id of finishedUnseen) if (!openIds.has(id)) finishedUnseen.delete(id)
     const tabs: SessionTab[] = []
     for (const id of ids) {
       const owner = ownerOf(id, list)
       const row = list.byId[id]
       const title = sessionTitle(row)
-      const hostStatus = status?.get(id)
-      const running = hostStatus?.running ?? row?.running ?? false
-      const subagentRunning = legacyParents?.has(id) ?? list.projectionsBySession?.[id]?.values.subagentCatalog?.some(
-        child => status?.get(child.id)?.running ?? list.byId[child.id]?.running,
-      )
-      const kind = hostStatus?.pendingInteraction?.kind ?? pending?.get(id)?.kind
-      const pendingInteraction = kind === 'approval' || kind === 'plan-review' || kind === 'question' ? kind : undefined
-      if (status || running || id === selected) finishedUnseen.delete(id)
+      const { hostStatus, running, subagentRunning, pendingInteraction, request } = activity(id)
+      const previous = previousTabs.get(id)
+      // Use the selection from this same host update, even if React is still
+      // showing the preceding tab. A panel can cover a selected conversation.
+      const background = id !== selected || panel != null || !!foreground
+      const canNotify = live && background && !!previous && !snapshot.restoringTabIds?.has(id)
+      const change = recordRequest(id, pendingInteraction && request, canNotify)
+      if (change === 'arrived') arrivals.push(id)
+      if (change === 'superseded') superseded.push(id)
+      // The running flag and turn/end can arrive in either order. Keep the
+      // reminder across other panels and chats until this chat is actually shown.
+      // Once an uncovered chat has a real host reminder, follow its read marks again.
+      if ((id === selected && panel === null) || (running && !previous?.running)
+        || (id !== covered && hostStatus?.completionUnread)) {
+        panelUnread.delete(id)
+      } else if (id === covered && row && !running && previous?.running && !panelUnread.has(id)) {
+        panelUnread.set(id, hostStatus?.completionFailed ? 'failed' : 'done')
+      }
+      if (statusSource || running || id === selected) finishedUnseen.delete(id)
       // The 0.1 catalog remembers completions even when both running updates arrive before sync.
-      else if (row && (row.completed || wasRunning.has(id))) finishedUnseen.add(id)
+      else if (row && (row.completed || previous?.running)) finishedUnseen.add(id)
       let unread: SessionTab['unread']
       if (!running && hostStatus?.completionUnread) unread = hostStatus.completionFailed ? 'failed' : 'done'
+      else if (!running && panelUnread.has(id)) unread = panelUnread.get(id)
       else if (finishedUnseen.has(id)) unread = 'done'
       tabs.push({
         id, title, workspaceId: owner, running, ...(!running && subagentRunning && { subagentRunning }),
@@ -723,6 +848,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         ...(collapsedWorkspaceIds.length && { collapsedWorkspaceIds }),
         ...(pendingOwners.size && { pendingOwners: [...pendingOwners] }),
         ...(finishedUnseen.size && { unread: [...finishedUnseen] }),
+        ...(panelUnread.size && { panelUnread: [...panelUnread] }),
       }
       const serialized = JSON.stringify(state)
       if (serialized !== stored) {
@@ -755,6 +881,9 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         collapsedWorkspaceIds, workspaceColorSlots: displayed.workspaceColorSlots,
       }
       publish()
+    }
+    if (arrivals.length || superseded.length) {
+      for (const notify of requestListeners) notify(arrivals, superseded)
     }
     for (const notify of workspaceSessionListeners) notify()
   }
@@ -1287,6 +1416,11 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
 
   return {
     getSnapshot: () => displayed,
+    subscribeTaskRequests(notify) {
+      if (disposed) return () => {}
+      requestListeners.add(notify)
+      return () => { requestListeners.delete(notify) }
+    },
     getWorkspaceSessions,
     getSessionUpdatedAt: id => sessions.list.getSnapshot().byId[id]?.updatedAt,
     subscribeWorkspaceSessions(notify) {
@@ -1362,10 +1496,13 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       edits = undefined
       stopPanelWait()
       stopWatchingPanels?.()
+      coveredWatch?.stop()
       refreshWatch?.stop()
       refreshWatch = undefined
       for (const stop of stops) stop()
       listeners.clear()
+      requestListeners.clear()
+      requestHistory.clear()
       workspaceSessionListeners.clear()
       workspaceSessionCache.clear()
       for (const ref of references.values()) ref.release()

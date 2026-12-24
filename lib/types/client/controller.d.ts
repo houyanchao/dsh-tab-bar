@@ -1,11 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { NavigationTabs } from './navigationTabs.tsx';
+import { type TaskState } from './taskGroups.ts';
 export declare const EMPTY_PANEL_ID = "dsh-tab-bar-empty";
-export interface WorkspaceSession {
+export interface WorkspaceSession extends Pick<SessionTab, 'id' | 'title'> {
+    readonly state?: TaskState;
+}
+export interface SessionTab {
     readonly id: string;
     readonly title: string;
-}
-export interface SessionTab extends WorkspaceSession {
     readonly running: boolean;
     /** The session itself is idle but a subagent is still running. */
     readonly subagentRunning?: boolean;
@@ -14,18 +16,24 @@ export interface SessionTab extends WorkspaceSession {
     /** An unread completion or a session the user marked unread. */
     readonly unread?: 'done' | 'failed';
 }
+interface PendingInteraction {
+    readonly kind: string;
+    readonly key?: string;
+    /** Newer hosts can also publish a restored or read-only question card. */
+    readonly review?: unknown;
+    getSnapshot?(): {
+        readonly state?: string;
+    };
+}
 /** The subset of the 0.2 `uiSession.sessionStatus` table read here. */
 export type SessionStatusSource = Observable<ReadonlyMap<string, {
     readonly running?: boolean;
-    readonly pendingInteraction?: {
-        readonly kind: string;
-    };
+    readonly pendingInteraction?: PendingInteraction;
     readonly completionUnread: boolean;
     readonly completionFailed?: boolean;
 }>>;
-type PendingInteractionSource = Observable<ReadonlyMap<string, {
-    readonly kind: string;
-}>>;
+type PendingInteractionSource = Observable<ReadonlyMap<string, PendingInteraction>>;
+type TaskRequestListener = (arrivals: readonly string[], superseded: readonly string[]) => void;
 export interface TabWorkspace {
     readonly id: string;
     readonly name: string;
@@ -59,6 +67,8 @@ export interface TabSnapshot {
 }
 export interface TabController {
     subscribe(notify: () => void): () => void;
+    /** New background requests and notices displaced by a previously seen request. */
+    subscribeTaskRequests(notify: TaskRequestListener): () => void;
     getSnapshot(): TabSnapshot;
     subscribeWorkspaceSessions(notify: () => void): () => void;
     getWorkspaceSessions(workspaceId: string): readonly WorkspaceSession[];

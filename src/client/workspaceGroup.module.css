@@ -79,6 +79,38 @@
 }
 .closedSession { color: var(--closed-session-ink); }
 
+.session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.session > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.session > :first-child { flex: 1; min-width: 0; }
+.state {
+  flex: none;
+  max-inline-size: 56%;
+  color: var(--dsw-alias-label-tertiary, GrayText);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Anchor the dot on the count so status changes never shift adjacent tabs. */
+.marker {
+  position: absolute;
+  top: -5px;
+  inset-inline-end: -5px;
+  display: grid;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--tabs-frame);
+  pointer-events: none;
+}
 .menu > [role='menu'] {
   position: static;
   z-index: 0;

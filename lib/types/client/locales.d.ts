@@ -1,5 +1,25 @@
 export declare const NS = "dsh-tab-bar";
 export declare const zh: {
+    readonly 'tasks.title': "任务中心";
+    readonly 'tasks.scope': "当前窗口 · 已打开的会话";
+    readonly 'tasks.pending': "需要你处理";
+    readonly 'tasks.failed': "出错未读";
+    readonly 'tasks.running': "运行中";
+    readonly 'tasks.done': "其他未读";
+    readonly 'tasks.error': "运行出错";
+    readonly 'tasks.unread': "未读";
+    readonly 'tasks.subagent': "子任务运行中";
+    readonly 'tasks.current': "当前";
+    readonly 'tasks.empty': "暂无进行中或待查看的会话";
+    readonly 'tasks.restoring': "正在恢复会话…";
+    readonly 'tasks.close': "关闭任务中心";
+    readonly 'notice.total': "{count} 个会话等你处理";
+    readonly 'notice.approval': "{count} 项审批";
+    readonly 'notice.question': "{count} 个问题";
+    readonly 'notice.plan-review': "{count} 份计划";
+    readonly 'notice.open': "查看会话";
+    readonly 'notice.tasks': "查看任务";
+    readonly 'notice.dismiss': "收起提醒，保留待办";
     readonly 'tabs.label': "标签页";
     readonly 'empty.title': "没有打开的会话";
     readonly 'empty.hint': "从左侧栏打开已有会话或新建会话。";

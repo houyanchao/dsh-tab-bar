@@ -443,7 +443,6 @@
   color: var(--dsw-alias-label-secondary, GrayText);
   font-size: var(--dsh-content-font-size-secondary, 13px);
 }
-.creatingPage .status { width: 22px; height: 22px; }
 .strip .add[aria-disabled="true"] { cursor: progress; color: var(--tabs-muted); }
 
 .tabCaption {
@@ -482,17 +481,6 @@
 .unread {
   flex: none;
   pointer-events: none;
-  animation: unread-in 200ms var(--ds-ease-out, ease-out);
-}
-
-/* Center the 10px sidebar dot in the same 14px space as the running ring. */
-.waitingDot {
-  margin-inline: 2px;
-  pointer-events: none;
-}
-
-@keyframes unread-in {
-  from { opacity: 0; transform: scale(0.4); }
 }
 
 .conversationIcon, .status, .navigationIcon {
@@ -502,7 +490,7 @@
   pointer-events: none;
 }
 
-.navigationIcon {
+.status, .navigationIcon {
   display: inline-grid;
   place-items: center;
 }
@@ -522,40 +510,6 @@
   stroke: currentColor;
   stroke-width: 1.5;
   stroke-linejoin: round;
-}
-
-.status {
-  overflow: visible;
-  color: var(--dsw-static-deepseek-450, #4d6bfe);
-}
-
-.status circle {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-}
-
-.statusTrack { opacity: 0.16; }
-
-/* The arc grows and shrinks while it turns, like Chrome's loading throbber. */
-.statusArc {
-  stroke-linecap: round;
-  stroke-dasharray: 6 100;
-  transform-box: fill-box;
-  transform-origin: center;
-  animation:
-    status-spin 1.6s linear infinite,
-    status-sweep 1.2s ease-in-out infinite;
-}
-
-@keyframes status-spin {
-  to { transform: rotate(360deg); }
-}
-
-@keyframes status-sweep {
-  0% { stroke-dasharray: 6 100; stroke-dashoffset: 0; }
-  50% { stroke-dasharray: 56 100; stroke-dashoffset: -16; }
-  100% { stroke-dasharray: 6 100; stroke-dashoffset: -94; }
 }
 
 .strip .close, .strip .refresh, .strip .add, .strip .about {
@@ -591,7 +545,8 @@
 }
 
 .strip .refresh[data-refreshing] { cursor: progress; }
-.refresh[data-refreshing] svg { animation: status-spin 900ms linear infinite; }
+.refresh[data-refreshing] svg { animation: refresh-spin 900ms linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
 
 .strip .add, .strip .about {
   align-self: flex-end;
@@ -849,9 +804,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .statusArc { animation: none; stroke-dasharray: 70 100; }
   .refresh[data-refreshing] svg { animation: none; }
-  .unread { animation: none; }
   .hint { animation: none; }
 }
 
@@ -896,5 +849,4 @@
   .strip, .groupControls, .item { --group-rail: ButtonText; }
   .groupFace::before { border: 1px solid ButtonText; }
   .groupFace:has([aria-controls])::before { border-color: Highlight; }
-  .status { color: Highlight; }
 }

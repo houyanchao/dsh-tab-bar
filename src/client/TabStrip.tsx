@@ -5,6 +5,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { PropsRuntime, Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import { EMPTY_PANEL_ID, type SessionTab, type TabController, type TabSnapshot } from './controller.ts'
 import type { TabKey } from './locales.ts'
+import { TaskCenter } from './TaskCenter.tsx'
+import { tabState, taskDotStates, taskGroup } from './taskGroups.ts'
 import { AboutButton } from './AboutDialog.tsx'
 import { NavigationIcon, type NavigationTab, type NavigationTabs } from './navigationTabs.tsx'
 import type { TimelineInstaller } from './timelineInstaller.ts'
@@ -48,13 +50,6 @@ function ConversationIcon() {
   </svg>
 }
 
-function LoadingIcon({ running = false }: { running?: boolean }) {
-  return <svg className={css.status} viewBox="0 0 16 16" aria-hidden="true" data-dsh-tab-bar={running ? 'running' : undefined}>
-    <circle className={css.statusTrack} cx="8" cy="8" r="6" />
-    <circle className={css.statusArc} cx="8" cy="8" r="6" pathLength="100" />
-  </svg>
-}
-
 function CreationOverlay({ mount, showPage, message }: { mount: HTMLElement, showPage: boolean, message: string }) {
   const overlay = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
@@ -87,7 +82,7 @@ function CreationOverlay({ mount, showPage, message }: { mount: HTMLElement, sho
   return <div ref={overlay} className={showPage ? `${css.creationGuard} ${css.creatingPage}` : css.creationGuard}
     data-dsh-tab-bar={showPage ? 'creating-page' : 'creation-guard'}
     role={showPage ? 'status' : undefined} aria-hidden={showPage ? undefined : true}>
-    {showPage && <><LoadingIcon /><span>{message}</span></>}
+    {showPage && <><StateDot state="ongoing" size={22} /><span>{message}</span></>}
   </div>
 }
 
@@ -96,6 +91,7 @@ const statusLabels = {
   approval: 'tab.waitingApproval',
   'plan-review': 'tab.planReview',
   running: 'tab.running',
+  subagent: 'tasks.subagent',
   done: 'tab.unread',
   failed: 'tab.failed',
 } as const
@@ -338,6 +334,11 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
   }, [refreshToast])
   // The tab holding keyboard focus. Arrow keys move it without opening the session.
   const [focusedId, setFocusedId] = useState<string | null>(null)
+  const showTasks = tabs.length > 0 || !!restoringTabIds?.size
+  const [tasksOpen, setTasksOpen] = useState(false)
+  useLayoutEffect(() => {
+    if (!showTasks) setTasksOpen(false)
+  }, [showTasks])
   const [previewWorkspaceId, setPreviewWorkspaceId] = useState<string | null>(null)
   const hintNode = useRef<HTMLDivElement>(null)
   const hintTimer = useRef<number | undefined>(undefined)
@@ -1072,7 +1073,8 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     const running = tab.running || tab.subagentRunning
     const showRefresh = active && !tab.panel && !tab.pendingInteraction && !running && (reloading || snapshot.refreshableId === tab.id)
     const refreshLabel = t(reloading ? 'tab.refreshing' : 'tab.refresh')
-    const state = tab.pendingInteraction ?? (running ? 'running' : tab.unread)
+    const state = tabState(tab)
+    const group = state && taskGroup(state)
     const label = state ? `${accessibleTitle} · ${t(statusLabels[state])}` : accessibleTitle
     return (
       <div className={css.item} role="presentation" key={tab.id} style={groupStyle}
@@ -1105,15 +1107,15 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           onFocus={event => { setFocusedId(tab.id); details?.onFocus?.(event) }}
           onClick={() => open(tab.id)} onKeyDown={e => navigate(e, index)}
         >
-          {tab.panel ? <NavigationIcon title={title} active={active} /> : tab.pendingInteraction ? (
-            <StateDot className={css.waitingDot} state="warning" size={10} />
-          ) : state === 'running' ? (
-            <LoadingIcon running />
+          {tab.panel ? <NavigationIcon title={title} active={active} /> : group === 'pending' || group === 'running' ? (
+            <span className={css.status} data-dsh-tab-bar={group === 'running' ? 'running' : undefined}>
+              <StateDot state={taskDotStates[group]} />
+            </span>
           ) : (
             <ConversationIcon />
           )}
           <span className={css.tabCaption}>
-            {(state === 'done' || state === 'failed') && <StateDot className={css.unread} state={state === 'failed' ? 'error' : 'done'} size={8} />}
+            {(group === 'done' || group === 'failed') && <StateDot className={css.unread} state={taskDotStates[group]} />}
             {tab.panel ? <span className={css.title}>{title}</span> : <FadingLabel className={css.title}>{title}</FadingLabel>}
           </span>
         </button>
@@ -1168,9 +1170,9 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
             {workspaceId && <div className={css.groupControls} style={groupStyle} role="presentation" data-workspace-id={workspaceId}>
               <WorkspaceGroup workspaceId={workspaceId} name={name} path={workspace?.path} openTabs={members}
                 creating={creatingWorkspace != null}
-                contextMenu={contextMenu} isContextMenuOpen={menuBridge.isOpen}
+                contextMenu={contextMenu} isContextMenuOpen={() => tasksOpen || menuBridge.isOpen()}
                 collapsed={collapsed.has(workspaceId)} activeId={selectedTabId === sessionId ? sessionId : null}
-                previewOpen={previewWorkspaceId === workspaceId} setPreviewOpen={setPreviewWorkspaceId}
+                previewOpen={!tasksOpen && previewWorkspaceId === workspaceId} setPreviewOpen={setPreviewWorkspaceId}
                 controller={controller} t={t} onOpen={open} onCreate={create} onCloseGroup={closeGroup}
                 onHover={holdGroupWidth} onToggle={event => toggleGroup(workspaceId, event)} />
             </div>}
@@ -1181,7 +1183,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
                 data-dsh-tab-bar="creating" data-grouped={Boolean(workspaceId) || undefined} data-active={isCreatingTabSelected || undefined}>
                 {isCreatingTabSelected && <TabSurface grouped={Boolean(workspaceId)} />}
                 <span className={css.tab} role="tab" aria-selected={isCreatingTabSelected} aria-disabled="true" aria-busy="true">
-                  <LoadingIcon /><span className={css.tabCaption}><FadingLabel className={css.title}>{t('tab.untitled')}</FadingLabel></span>
+                  <StateDot state="ongoing" /><span className={css.tabCaption}><FadingLabel className={css.title}>{t('tab.untitled')}</FadingLabel></span>
                 </span>
             </div>}
           </Fragment>
@@ -1199,6 +1201,24 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
         </button>
       )}
       <div ref={rightActions} className={css.rightActions}>
+        {showTasks && <TaskCenter
+          tabs={tabs} restoring={!!restoringTabIds?.size} activeId={selectedTabId}
+          subscribeTaskRequests={controller.subscribeTaskRequests}
+          workspaceName={workspaceName} t={t} open={tasksOpen} setOpen={setTasksOpen}
+          onShow={() => { hideHint(); setPreviewWorkspaceId(null); setMenu(null) }}
+          onSelect={id => {
+            const current = controller.getSnapshot()
+            if (!current.tabs.some(tab => tab.id === id) || current.restoringTabIds?.has(id)) {
+              setError('error.open')
+              return
+            }
+            if (id === selectedTabId) tabButtons.current.get(id)?.focus()
+            else {
+              pendingFocus.current = id
+              void open(id)
+            }
+          }}
+        />}
         {updateLabel && <a className={css.update} data-dsh-tab-bar="update"
           href={npmPluginUrl} target="_blank" rel="noopener noreferrer"
           aria-label={updateLabel} title={updateLabel}
