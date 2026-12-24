@@ -251,17 +251,32 @@
 .groupControls {
   position: relative;
   --group-gap: 7px;
+  --group-start: calc(var(--tabs-group-wing) + 12px);
+  --group-compact-start: calc(16px - var(--group-gap));
   display: inline-flex;
   flex: none;
   align-items: center;
   box-sizing: border-box;
-  margin-inline: calc(var(--tabs-group-wing) + 12px) var(--group-gap);
+  margin-inline: var(--group-start) var(--group-gap);
   color: var(--workspace-ink, var(--tabs-page));
   font-weight: 500;
   user-select: none;
 }
 
 .groupControls:first-child { margin-inline-start: 0; }
+.groupControls + .groupControls { margin-inline-start: var(--group-compact-start); }
+@media (prefers-reduced-motion: no-preference) {
+  .groupControls[data-compact] { --dsh-tab-bar-open: 0; }
+  /* Until the last tab unmounts, the next header still has its full start margin.
+     Ease out the difference here so the rail and the next header move together. */
+  .groupControls:has(+ .item[data-group-motion]) {
+    --group-bridge: calc(var(--group-gap)
+      + (var(--group-compact-start) - var(--group-start)) * (1 - var(--dsh-tab-bar-open)));
+    margin-inline-end: var(--group-bridge);
+    transition: --dsh-tab-bar-open var(--group-motion);
+  }
+}
+
 .groupFace {
   --group-face-inset: 2px;
   --group-highlight-shadow: inset 0 0 0 100px color-mix(in srgb, var(--workspace-ink, currentColor) 10%, transparent);
@@ -378,7 +393,7 @@
   border-end-start-radius: 0;
 }
 .groupControls:has(+ .item[data-grouped])::after {
-  inset-inline-end: calc(0px - var(--group-gap));
+  inset-inline-end: calc(0px - var(--group-bridge, var(--group-gap)));
   border-start-end-radius: 0;
   border-end-end-radius: 0;
 }
@@ -400,7 +415,7 @@
   inset-inline-end: calc(0px - var(--tabs-group-wing));
 }
 .groupControls:has(+ .groupControls)::after {
-  inset-inline-end: calc(0px - var(--group-gap) - var(--tabs-group-wing));
+  inset-inline-end: -4px;
 }
 .groupControls:has(+ .item:not([data-grouped])),
 .item[data-grouped]:has(+ .item:not([data-grouped])) {

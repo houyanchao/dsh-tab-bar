@@ -51,7 +51,7 @@ export const zh = {
   'update.details': '有新版本 v{version}，查看更新',
   'about.open': '关于插件',
   'about.title': '会话标签栏',
-  'about.description': '像浏览器一样，每个会话一个标签，高效切换。',
+  'about.description': '像浏览器一样，每个会话一个标签页，高效切换。',
   'about.share': '分享',
   'about.shareText': `DeepSeek Harness 插件：${NS}`,
   'about.shareHint': '复制「{info}」',

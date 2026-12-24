@@ -3,7 +3,7 @@
 <!-- <img src="./docs/deepseek-harness-tab-bar-banner-v2.png" alt="DeepSeek Harness 会话标签栏插件，鲸鱼娘展示可点击切换的会话标签页"> -->
 <img src="./docs/tab-mark-blue-white.png" alt="会话标签栏 Logo" width="96" height="96">
 
-像浏览器一样，每个会话一个标签，高效切换。
+像浏览器一样，每个会话一个标签页，高效切换。
 
 [![DSH Plugin](https://img.shields.io/badge/DeepSeek%20Harness-plugin-6128FF)](https://deepseek-harness.github.io/deepseek-harness/)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)

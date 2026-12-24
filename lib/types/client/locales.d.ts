@@ -50,7 +50,7 @@ export declare const zh: {
     readonly 'update.details': "有新版本 v{version}，查看更新";
     readonly 'about.open': "关于插件";
     readonly 'about.title': "会话标签栏";
-    readonly 'about.description': "像浏览器一样，每个会话一个标签，高效切换。";
+    readonly 'about.description': "像浏览器一样，每个会话一个标签页，高效切换。";
     readonly 'about.share': "分享";
     readonly 'about.shareText': "DeepSeek Harness 插件：dsh-tab-bar";
     readonly 'about.shareHint': "复制「{info}」";

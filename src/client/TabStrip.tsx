@@ -1160,14 +1160,18 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setFocusedId(null)
         }}
       >
-        {groupIds.map(workspaceId => {
+        {groupIds.map((workspaceId, index) => {
           const members = groups.get(workspaceId) ?? []
           const name = workspaceName(workspaceId)
           const workspace = workspacesById.get(workspaceId)
           const groupStyle = workspaceId ? workspaceStyle(workspaceId) : undefined
           const creationMotion = groupMotion(workspaceId, isCreatingTabSelected)
+          const compact = collapsed.has(workspaceId) && Boolean(groupIds[index + 1])
+            && !(isCreatingTabSelected && creatingWorkspace === workspaceId)
+            && !members.some(tab => tab.id === selectedTabId)
           return <Fragment key={workspaceId}>
-            {workspaceId && <div className={css.groupControls} style={groupStyle} role="presentation" data-workspace-id={workspaceId}>
+            {workspaceId && <div className={css.groupControls} style={groupStyle} role="presentation"
+              data-workspace-id={workspaceId} data-compact={compact || undefined}>
               <WorkspaceGroup workspaceId={workspaceId} name={name} path={workspace?.path} openTabs={members}
                 creating={creatingWorkspace != null}
                 contextMenu={contextMenu} isContextMenuOpen={() => tasksOpen || menuBridge.isOpen()}
