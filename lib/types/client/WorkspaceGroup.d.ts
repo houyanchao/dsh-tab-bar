@@ -1,6 +1,6 @@
 import { type Dispatch, type HTMLAttributes, type MouseEvent, type SetStateAction } from 'react';
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots';
-import type { SessionTab, TabController } from './controller.ts';
+import { type SessionTab, type TabController } from './controller.ts';
 import type { TabKey } from './locales.ts';
 type TriggerProps = Pick<HTMLAttributes<HTMLButtonElement>, 'onContextMenu' | 'onKeyDown' | 'tabIndex'>;
 export interface WorkspaceContextMenu {

@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { NavigationTabs } from './navigationTabs.tsx'
+import { closeBatch, type ClosedEntry } from './tabHistory.ts'
 import { tabState, type TaskState } from './taskGroups.ts'
 import { workspaceOrderWithPending, workspaceSlots } from './workspaceColor.ts'
 
@@ -9,6 +10,7 @@ const STORAGE_KEY = 'dsh-tab-bar.window.v1'
 const PANEL_RESTORE_WAIT_MS = 500
 const PANEL_CATALOG_WAIT_LIMIT_MS = 3000
 const CREATION_LOADING_DELAY_MS = 200
+const CLOSED_TAB_LIMIT = 20
 
 export interface WorkspaceSession extends Pick<SessionTab, 'id' | 'title'> {
   readonly state?: TaskState
@@ -22,8 +24,17 @@ export interface SessionTab {
   readonly subagentRunning?: boolean
   readonly pendingInteraction?: 'approval' | 'plan-review' | 'question'
   readonly workspaceId: string
+  readonly pinned?: true
+  readonly pinPending?: true
   /** An unread completion or a session the user marked unread. */
   readonly unread?: 'done' | 'failed'
+}
+
+export type ClosedTab = Pick<SessionTab, 'id' | 'title' | 'workspaceId' | 'pinned'>
+
+/** A pin request can still succeed while the user closes the rest of a group. */
+export function canBulkClose(tab: SessionTab): boolean {
+  return !tab.pinned && !tab.pinPending
 }
 
 interface PendingInteraction {
@@ -64,6 +75,10 @@ export interface TabSnapshot {
   readonly restoringTabIds: ReadonlySet<string> | null
   readonly restoringPanelIds: ReadonlySet<string> | null
   readonly tabs: readonly SessionTab[]
+  /** Window-local entries for the empty page, newest gesture first. */
+  readonly recentlyClosed: readonly ClosedTab[]
+  /** Newest gesture with at least two entries left in the history. */
+  readonly lastClosedBatch: { readonly id: symbol, readonly size: number } | null
   readonly activeId: string | null
   /** The session requested from the tab strip before the host switches pages. */
   readonly pendingSelectionId?: string
@@ -89,16 +104,20 @@ export interface TabController {
   observePanel(id: string | null): void
   beginPanelNavigation(): AbortSignal
   selectPanel(id: string | null): void
-  /** A newly forked session opens immediately after its source tab, if still open. */
+  /** A fork opens after its source, respecting the workspace's pinned section. */
   open(id: string, forkedFrom?: string): void
   openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>
+  restoreClosedAfterPaint(target: string | symbol, afterPaint: () => Promise<void>): Promise<void>
+  /** Permission for the requested sidebar action, including host capability. */
+  pinAccess(id: string, pinned: boolean): Observable<boolean>
+  setPinned(id: string, pinned: boolean): Promise<void>
   canRefresh(id: string): boolean
   refresh(id: string): Promise<void>
   close(id: string): void
   closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>
-  /** Close the workspace's open tabs, including those hidden by its collapsed header. */
+  /** Close the workspace's unpinned tabs, including those hidden by its collapsed header. */
   closeGroupAfterPaint(workspaceId: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>
-  /** Close every tab after `id` in strip order, or only those in its own group. */
+  /** Close unpinned tabs after `id` in strip order, or only those in its own group. */
   closeToRight(id: string, sameGroup: boolean): void
   closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>
   move(id: string, toIndex: number): void
@@ -116,6 +135,9 @@ interface Observable<T> {
   getSnapshot(): T
   subscribe(notify: () => void): () => void
 }
+
+const noPinAccess: Observable<boolean> = { getSnapshot: () => false, subscribe: () => () => {} }
+const unrestrictedPinAccess: Observable<boolean> = { getSnapshot: () => true, subscribe: () => () => {} }
 
 interface DraftState {
   draft: string
@@ -199,6 +221,8 @@ interface WorkspaceList {
   state?: 'idle' | 'loading' | 'error'
   items: readonly Workspace[]
   archivedSessionIds: readonly string[]
+  /** Older DSH versions have no session pins. */
+  pinnedSessionIds?: readonly string[]
   phase?: string
 }
 
@@ -223,6 +247,8 @@ interface Host {
   }
   uiWorkspace: {
     openSession(id: string): void
+    pinSession?(id: string): Promise<void>
+    unpinSession?(id: string): Promise<void>
   }
   layout: {
     selectPanel(id: string | null): void
@@ -339,6 +365,10 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   const saved = readWindow()
   let { ids, empty, restoreSelection, recent, collapsedWorkspaceIds } = saved
   const { pendingOwners, panelUnread } = saved
+  const pendingPins = new Set<string>()
+  let history: readonly ClosedEntry[] = []
+  let recentlyClosed: readonly ClosedTab[] = []
+  let lastClosedBatch: TabSnapshot['lastClosedBatch'] = null
   let coveredWatch: { id: string, source: SessionEventSource, stop(): void } | undefined
   // Hosts without a shared read state: tabs whose run ended while another tab was selected.
   const finishedUnseen = saved.unread
@@ -389,14 +419,17 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   let snapshot: TabSnapshot = {
     creatingWorkspace: null, foregroundCreation: null, showCreationLoadingPage: false, isCreatingTabSelected: false,
     restoringTabIds: ids.length || awaitingPanelIds ? new Set(ids) : null, tabs: [], activeId: null, refreshableId: null,
-    restoringPanelIds: awaitingPanelIds,
+    restoringPanelIds: awaitingPanelIds, recentlyClosed, lastClosedBatch,
     workspaces: choices, workspaceColorSlots: new Map(), collapsedWorkspaceIds,
   }
 
   // Host reconciliation continues against snapshot while the strip displays the user's pending edits.
   let displayed = snapshot
   type TabEdits = {
-    closed: Set<string>, backgroundClosed: Set<string>, target?: string | null, openPage: boolean, revision: number,
+    closed: Map<string, ClosedEntry>, backgroundClosed: Map<string, ClosedEntry>,
+    bulkClosed?: Set<string>,
+    target?: string | null, openPage: boolean, revision: number,
+    restore?: readonly ClosedEntry[],
     remainingPanel?: string,
     unsubscribe?: () => void,
   }
@@ -415,6 +448,11 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
 
   function compareWorkspaceOrder(a: SessionTab, b: SessionTab) {
     return (groupOrder.get(a.workspaceId) ?? choices.length) - (groupOrder.get(b.workspaceId) ?? choices.length)
+      || Number(!!b.pinned) - Number(!!a.pinned)
+  }
+
+  function closedWorkspace({ tab, pendingOwner }: ClosedEntry, list: SessionList): string {
+    return ownerOf(tab.id, list) || (pendingOwner && groupOrder.has(pendingOwner) ? pendingOwner : '')
   }
 
   function publishCreation(): void {
@@ -422,21 +460,53 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     publish()
   }
 
+  // Recompute both order and selection before paint and at commit. A host update
+  // can remove the requested target while leaving other tabs in its batch.
+  function projectSelection({ target, restore, closed }: TabEdits, pending?: string[]) {
+    if (!restore) return { target }
+    const list = sessions.list.getSnapshot()
+    const work = workspaces.list.getSnapshot()
+    const archived = new Set(work.archivedSessionIds)
+    const tabs = snapshot.tabs.filter(tab => !closed.has(tab.id))
+    const restored: ClosedEntry[] = []
+    for (const entry of restore) {
+      const { id } = entry.tab
+      const pinned = work.pinnedSessionIds?.includes(id)
+      const row = list.byId[id]
+      if (!row || archived.has(id) || closed.has(id) || !history.includes(entry)) continue
+      const workspaceId = closedWorkspace(entry, list)
+      if (workspaceId) pending?.push(workspaceId)
+      // Empty-page restores already arrive in the batch's original visual order.
+      tabs.push({
+        id, workspaceId, title: sessionTitle(row), running: !!row.running, ...(pinned && { pinned: true }),
+      })
+      restored.push(entry)
+    }
+    const selected = target && list.byId[target] && !archived.has(target) && tabs.some(tab => tab.id === target)
+      ? target : restored[0]?.tab.id
+    return { target: selected, plan: { tabs, restored } }
+  }
+
   function publish(): void {
     let next = snapshot
     const pending = [...pendingCreations.values()]
     if (edits && (edits.closed.size || edits.target !== undefined)) {
-      const { closed, target, openPage } = edits
+      const { closed, openPage } = edits
+      const { target, plan } = projectSelection(edits, pending)
       const activeId = target === undefined ? snapshot.activeId : target
       let tabs = closed.size ? snapshot.tabs.filter(tab => !closed.has(tab.id)) : snapshot.tabs
-      if (openPage && target && !tabs.some(tab => tab.id === target)) {
+      if (plan) {
+        tabs = plan.tabs.sort(compareWorkspaceOrder)
+      } else if (openPage && target && !tabs.some(tab => tab.id === target)) {
         // The workspace history can select a saved session that has no tab yet.
         const list = sessions.list.getSnapshot()
         const row = list.byId[target]
         if (row) {
           const workspaceId = ownerOf(target, list)
           pending.push(workspaceId)
-          tabs = [...tabs, { id: target, title: sessionTitle(row), workspaceId, running: !!row.running }].sort(compareWorkspaceOrder)
+          const pinned = workspaces.list.getSnapshot().pinnedSessionIds?.includes(target)
+          tabs = [...tabs, { id: target, title: sessionTitle(row), workspaceId, running: !!row.running,
+            ...(pinned && { pinned: true as const }) }].sort(compareWorkspaceOrder)
         }
       }
       next = {
@@ -778,6 +848,36 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       previousGroupSelection = null
     }
 
+    const pinnedIds = new Set(work.pinnedSessionIds)
+    if (history.length) {
+      const unavailable = ({ tab: { id } }: ClosedEntry) => openIds.has(id) || archived.has(id) || (list.phase === 'ready' && !list.byId[id])
+      if (history.length > CLOSED_TAB_LIMIT || history.some(unavailable)) {
+        history = history.filter(entry => !unavailable(entry)).slice(0, CLOSED_TAB_LIMIT)
+      }
+      // Keep the close gesture stable during a restore. Project live metadata
+      // separately so a sidebar change never replaces the entry being restored.
+      const rows = history.map((entry, i): ClosedTab => {
+        const { tab } = entry
+        const { id } = tab
+        const row = list.byId[id]
+        const title = row ? sessionTitle(row) : tab.title
+        const workspaceId = ready ? closedWorkspace(entry, list) : tab.workspaceId
+        const pinned = pinnedIds.has(id)
+        const prev = recentlyClosed[i]
+        if (prev?.id === id && prev.title === title && prev.workspaceId === workspaceId && !!prev.pinned === pinned) return prev
+        return { id, title, workspaceId, ...(pinned && { pinned: true }) }
+      })
+      if (rows.length !== recentlyClosed.length || rows.some((row, i) => row !== recentlyClosed[i])) recentlyClosed = rows
+      // Entries from a single gesture stay together, even after pruning. A later
+      // single close (e.g. the last pinned tab) must not hide the batch action.
+      const batch = history.find((entry, i) => entry.batch === history[i + 1]?.batch)?.batch
+      if (!batch) lastClosedBatch = null
+      else {
+        const size = history.filter(entry => entry.batch === batch).length
+        if (lastClosedBatch?.id !== batch || lastClosedBatch.size !== size) lastClosedBatch = { id: batch, size }
+      }
+    }
+
     if (selected && sessions.retain && !references.has(selected)) {
       const ref = sessions.retain(selected, { source: 'dsh-tab-bar' })
       references.set(selected, ref)
@@ -835,11 +935,22 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       else if (!running && panelUnread.has(id)) unread = panelUnread.get(id)
       else if (finishedUnseen.has(id)) unread = 'done'
       tabs.push({
-        id, title, workspaceId: owner, running, ...(!running && subagentRunning && { subagentRunning }),
+        id, title, workspaceId: owner, running, ...(pinnedIds.has(id) && { pinned: true }),
+        ...(pendingPins.has(id) && { pinPending: true }),
+        ...(!running && subagentRunning && { subagentRunning }),
         ...(unread && { unread }), ...(pendingInteraction && { pendingInteraction }),
       })
     }
-    tabs.sort(compareWorkspaceOrder)
+    // A newly pinned open tab leads its group. Keep manual tab order on
+    // ordinary updates and reloads, independently of the sidebar's sort mode.
+    const newPins = new Map<string, number>()
+    for (const id of pinnedIds) {
+      if (!snapshot.restoringTabIds?.has(id) && previousTabs.has(id) && !previousTabs.get(id)?.pinned) newPins.set(id, newPins.size)
+    }
+    tabs.sort((a, b) => compareWorkspaceOrder(a, b)
+      || (newPins.get(a.id) ?? newPins.size) - (newPins.get(b.id) ?? newPins.size))
+    // Forks and workspace drops insert by id. Keep those anchors in visual order.
+    if (tabs.some(tab => tab.pinned) && tabs.some((tab, index) => tab.id !== ids[index])) ids = tabs.map(tab => tab.id)
     if (!restoreSelection) {
       const state = {
         ids, empty: empty || (!!closedOnDeparture && !ids.length),
@@ -865,7 +976,8 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     const sameTabs = tabs.length === snapshot.tabs.length && tabs.every((tab, index) => {
       const previous = snapshot.tabs[index]
       return previous?.id === tab.id && previous.title === tab.title && previous.running === tab.running
-        && previous.workspaceId === tab.workspaceId && previous.unread === tab.unread
+        && previous.workspaceId === tab.workspaceId && previous.unread === tab.unread && previous.pinned === tab.pinned
+        && previous.pinPending === tab.pinPending
         && previous.pendingInteraction === tab.pendingInteraction && previous.subagentRunning === tab.subagentRunning
     })
     catalogRevision++
@@ -874,11 +986,12 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       || snapshot.showCreationLoadingPage !== creation.showCreationLoadingPage || snapshot.isCreatingTabSelected !== creation.isCreatingTabSelected
       || snapshot.restoringTabIds !== restoringTabIds || snapshot.restoringPanelIds !== restoringPanelIds
       || snapshot.activeId !== activeId || snapshot.refreshableId !== refreshableId || snapshot.workspaces !== choices
-      || snapshot.collapsedWorkspaceIds !== collapsedWorkspaceIds) {
+      || snapshot.collapsedWorkspaceIds !== collapsedWorkspaceIds || snapshot.recentlyClosed !== recentlyClosed
+      || snapshot.lastClosedBatch !== lastClosedBatch) {
       snapshot = {
         ...creation,
         restoringTabIds, restoringPanelIds, tabs: sameTabs ? snapshot.tabs : tabs, activeId, refreshableId, workspaces: choices,
-        collapsedWorkspaceIds, workspaceColorSlots: displayed.workspaceColorSlots,
+        collapsedWorkspaceIds, recentlyClosed, lastClosedBatch, workspaceColorSlots: displayed.workspaceColorSlots,
       }
       publish()
     }
@@ -1017,6 +1130,15 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     return panels?.find(tab => !snapshot.restoringPanelIds?.has(tab.id))?.id
   }
 
+  function commitClosed(closed: ReadonlyMap<string, ClosedEntry>): void {
+    if (!closed.size) return
+    // A pending tab can be closed again before it ever opened. Leave its existing record alone.
+    const open = new Set(ids)
+    const committed = [...closed.values()].filter(entry => open.has(entry.tab.id))
+    if (committed.length) history = committed.concat(history)
+    ids = ids.filter(id => !closed.has(id))
+  }
+
   function close(id: string): void {
     if (disposed) return
     sync()
@@ -1024,10 +1146,9 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     if (index < 0) return
     if (id === snapshot.activeId || snapshot.tabs.length === 1) {
       const target = neighborAfterClose(snapshot, index)
-      previousGroupSelection = target
-      navigate(target, true, target === null ? panelAfterLastSession() : undefined)
+      navigateEditedSession(target, true, target === null ? panelAfterLastSession() : undefined)
     }
-    ids = ids.filter(candidate => candidate !== id)
+    commitClosed(closeBatch(snapshot.tabs, new Set([id]), pendingOwners))
     sync()
   }
 
@@ -1037,10 +1158,14 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     const signal = layout.beginNavigation()
     if (previous) previous.signal = signal
     change.target = target
+    // Selecting another visible tab or a neighbor after closing the provisional
+    // selection only changes focus. The remaining tabs still belong to the batch.
+    if (change.restore && !displayed.tabs.some(tab => tab.id === target)) change.restore = undefined
     change.remainingPanel = remainingPanel
     change.openPage = openPage
     const interrupted = () => {
       change.target = undefined
+      change.restore = undefined
       change.openPage = false
       publish()
     }
@@ -1070,7 +1195,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
 
   // While a new page owns navigation, the host can still be displaying a session
   // the user closed. If its replacement is also closed, advance the fallback again.
-  function departureAfterClose(closed?: ReadonlySet<string>): typeof closedOnDeparture {
+  function departureAfterClose(closed?: ReadonlyMap<string, ClosedEntry>): typeof closedOnDeparture {
     const list = sessions.list.getSnapshot()
     const current = currentSession(list, hostActive)
     const departure = closedOnDeparture?.id === current ? closedOnDeparture : undefined
@@ -1087,7 +1212,20 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   }
 
   function currentEdits(): TabEdits {
-    return edits ??= { closed: new Set(), backgroundClosed: new Set(), openPage: false, revision: 0 }
+    return edits ??= { closed: new Map(), backgroundClosed: new Map(), openPage: false, revision: 0 }
+  }
+
+  // The sidebar can publish a pin between the close gesture and the next paint.
+  // Only remove bulk closes, even when the frame includes explicit closes too.
+  function keepNewPins(change: TabEdits): void {
+    if (!change.bulkClosed?.size) return
+    for (const id of workspaces.list.getSnapshot().pinnedSessionIds ?? []) {
+      if (!change.bulkClosed.has(id) || !change.closed.delete(id)) continue
+      change.backgroundClosed.delete(id)
+      // Preserve a spared current session, or use a survivor instead of the empty page.
+      if (!change.openPage && snapshot.activeId === id) change.target = undefined
+      else if (change.target === null) change.target = id
+    }
   }
 
   async function applyAfterPaint(change: TabEdits, afterPaint: () => Promise<void>): Promise<void> {
@@ -1097,16 +1235,23 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       await afterPaint()
       if (disposed || edits !== change || change.revision !== revision) return
       change.unsubscribe?.()
-      const { target, openPage } = change
+      keepNewPins(change)
+      const { target, plan } = projectSelection(change)
       if (target !== undefined) {
         const remaining = change.remainingPanel && panelAfterLastSession(change.remainingPanel)
-        navigateEditedSession(target, !openPage, target === null ? remaining ?? EMPTY_PANEL_ID : undefined)
+        navigateEditedSession(target, !change.openPage, target === null ? remaining ?? EMPTY_PANEL_ID : undefined)
       } else closedOnDeparture = departureAfterClose(change.closed)
-      ids = ids.filter(id => !change.closed.has(id))
+      commitClosed(change.closed)
+      if (plan && target !== undefined) {
+        ids = plan.tabs.map(tab => tab.id)
+        for (const { tab, pendingOwner } of plan.restored) {
+          if (pendingOwner) pendingOwners.set(tab.id, pendingOwner)
+        }
+      }
     } catch (error) {
       if (!disposed && edits === change && change.revision === revision) {
         // Background closes do not depend on a later attempt to open a different tab.
-        ids = ids.filter(id => !change.backgroundClosed.has(id))
+        commitClosed(change.backgroundClosed)
       }
       throw error
     } finally {
@@ -1121,45 +1266,73 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     }
   }
 
+  function restoreClosedAfterPaint(target: string | symbol, afterPaint: () => Promise<void>): Promise<void> {
+    if (disposed) return Promise.resolve()
+    sync()
+    // A stale click from the empty page must not interrupt a new tab or tool panel.
+    if (displayed.tabs.length || displayed.closingLastTab || displayed.creatingWorkspace != null
+      || navigation?.getSnapshot().length) return Promise.resolve()
+    // Bind a batch click to the gesture the user saw, even if the history changed.
+    const batch = typeof target === 'symbol'
+    if (batch && target !== lastClosedBatch?.id) return Promise.resolve()
+    const entries = history.filter(entry => batch ? entry.batch === target : entry.tab.id === target)
+    const id = entries[0]?.tab.id
+    if (!id || !sessions.list.getSnapshot().byId[id]) return Promise.resolve()
+    const change = currentEdits()
+    selectAfterPaint(change, id, true)
+    change.restore = entries
+    return applyAfterPaint(change, afterPaint)
+  }
+
   function openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void> {
     if (disposed) return Promise.resolve()
     const change = currentEdits()
     change.closed.delete(id)
     change.backgroundClosed.delete(id)
+    change.bulkClosed?.delete(id)
     selectAfterPaint(change, id, true)
     return applyAfterPaint(change, afterPaint)
   }
 
-  function closeTabsAfterPaint(closing: Iterable<string>, target: string | null | undefined, afterPaint: () => Promise<void>, remainingPanel?: string): Promise<void> {
+  function closeTabsAfterPaint(
+    mode: 'single' | 'bulk', closing: ReadonlySet<string>, target: string | null | undefined,
+    afterPaint: () => Promise<void>, remainingPanel?: string,
+  ): Promise<void> {
     const change = currentEdits()
     const navigateOnClose = target !== undefined && !displayed.isCreatingTabSelected
     if (navigateOnClose) selectAfterPaint(change, target, change.openPage, remainingPanel)
-    for (const id of closing) {
-      change.closed.add(id)
-      if (!navigateOnClose) change.backgroundClosed.add(id)
+    // The newest gesture comes first, preserving left-to-right order within it.
+    const batch = closeBatch(displayed.tabs, closing, pendingOwners)
+    if (mode === 'bulk') {
+      change.bulkClosed ??= new Set()
+      for (const id of batch.keys()) change.bulkClosed.add(id)
     }
+    change.closed = new Map([...batch, ...change.closed])
+    if (!navigateOnClose) change.backgroundClosed = new Map([...batch, ...change.backgroundClosed])
     return applyAfterPaint(change, afterPaint)
   }
 
-  function closeWithNeighborAfterPaint(closing: ReadonlySet<string>, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
+  function closeWithNeighborAfterPaint(
+    mode: 'single' | 'bulk', closing: ReadonlySet<string>, afterPaint: () => Promise<void>, remainingPanel?: string | null,
+  ): Promise<void> {
     const { tabs, activeId } = displayed
     const index = tabs.findIndex(tab => closing.has(tab.id))
     if (disposed || index < 0) return Promise.resolve()
     const target = closing.size === tabs.length || (activeId !== null && closing.has(activeId))
       ? neighborAfterClose(displayed, index, tabs[index]!.workspaceId, closing) : undefined
     const panel = target === null && remainingPanel !== null ? panelAfterLastSession(remainingPanel) : undefined
-    return closeTabsAfterPaint(closing, target, afterPaint, panel)
+    return closeTabsAfterPaint(mode, closing, target, afterPaint, panel)
   }
 
   function closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
-    return closeWithNeighborAfterPaint(new Set([id]), afterPaint, remainingPanel)
+    return closeWithNeighborAfterPaint('single', new Set([id]), afterPaint, remainingPanel)
   }
 
   function closeGroupAfterPaint(workspaceId: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void> {
     if (!workspaceId) return Promise.resolve()
     const { tabs, restoringTabIds } = displayed
-    const closing = new Set(tabs.filter(tab => tab.workspaceId === workspaceId && !restoringTabIds?.has(tab.id)).map(tab => tab.id))
-    return closeWithNeighborAfterPaint(closing, afterPaint, remainingPanel)
+    const closing = new Set(tabs.filter(tab => canBulkClose(tab) && tab.workspaceId === workspaceId && !restoringTabIds?.has(tab.id)).map(tab => tab.id))
+    return closeWithNeighborAfterPaint('bulk', closing, afterPaint, remainingPanel)
   }
 
   function tabsToRight(state: TabSnapshot, id: string, sameGroup: boolean): Set<string> {
@@ -1168,14 +1341,14 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     if (index < 0) return new Set()
     const owner = tabs[index]!.workspaceId
     return new Set(tabs.slice(index + 1)
-      .filter(tab => !restoringTabIds?.has(tab.id) && (!sameGroup || tab.workspaceId === owner)).map(tab => tab.id))
+      .filter(tab => canBulkClose(tab) && !restoringTabIds?.has(tab.id) && (!sameGroup || tab.workspaceId === owner)).map(tab => tab.id))
   }
 
   function closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void> {
     const closing = tabsToRight(displayed, id, sameGroup)
     if (disposed || !closing.size) return Promise.resolve()
     const target = displayed.activeId !== null && closing.has(displayed.activeId) ? id : undefined
-    return closeTabsAfterPaint(closing, target, afterPaint)
+    return closeTabsAfterPaint('bulk', closing, target, afterPaint)
   }
 
   function closeToRight(id: string, sameGroup: boolean): void {
@@ -1184,11 +1357,37 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     const closing = tabsToRight(snapshot, id, sameGroup)
     if (!closing.size) return
     if (snapshot.activeId !== null && closing.has(snapshot.activeId)) {
-      previousGroupSelection = id
-      navigate(id, true)
+      navigateEditedSession(id, true)
     }
-    ids = ids.filter(candidate => !closing.has(candidate))
+    commitClosed(closeBatch(snapshot.tabs, closing, pendingOwners))
     sync()
+  }
+
+  function pinAccess(id: string, pinned: boolean): Observable<boolean> {
+    const work = workspaces.list.getSnapshot()
+    const method = pinned ? 'pinSession' : 'unpinSession'
+    if (!work.pinnedSessionIds || !uiWorkspace[method] || work.archivedSessionIds.includes(id)) return noPinAccess
+    const access = ctx.get?.('remoteAccess')
+    return access ? access.source('session', id, `workspace/${method}`) : unrestrictedPinAccess
+  }
+
+  async function setPinned(id: string, pinned: boolean): Promise<void> {
+    if (disposed || pendingPins.has(id)) return
+    sync()
+    const source = snapshot.tabs.find(tab => tab.id === id)
+    if (!source || !!source.pinned === pinned || edits?.closed.has(id) || snapshot.restoringTabIds?.has(id)) return
+    if (!pinAccess(id, pinned).getSnapshot()) return
+    // Use the same actions as the sidebar, including its saved-order update.
+    // Only the workspace feed can change the displayed pin, even on a late reply.
+    pendingPins.add(id)
+    try {
+      sync()
+      if (pinned) await uiWorkspace.pinSession!(id)
+      else await uiWorkspace.unpinSession!(id)
+    } finally {
+      pendingPins.delete(id)
+      sync()
+    }
   }
 
   function move(id: string, toIndex: number): void {
@@ -1196,12 +1395,12 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     sync()
     const source = snapshot.tabs.find(tab => tab.id === id)
     const target = snapshot.tabs[Math.max(0, Math.min(snapshot.tabs.length - 1, toIndex))]
-    if (!source || !target || source.id === target.id || source.workspaceId !== target.workspaceId) return
+    if (!source || !target || source.id === target.id || source.workspaceId !== target.workspaceId || source.pinned !== target.pinned) return
     const group = snapshot.tabs.filter(tab => tab.workspaceId === source.workspaceId).map(tab => tab.id)
     const slots = new Set(group)
     const to = group.indexOf(target.id)
-    group.splice(group.indexOf(id), 1)
-    group.splice(to, 0, id)
+    group.splice(group.indexOf(source.id), 1)
+    group.splice(to, 0, source.id)
     let index = 0
     ids = ids.map(key => slots.has(key) ? group[index++]! : key)
     sync()
@@ -1456,8 +1655,9 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         sync()
       } else layout.selectPanel(id)
     },
-    open, openAfterPaint, canRefresh, refresh, close, closeAfterPaint, closeGroupAfterPaint, closeToRight, closeToRightAfterPaint,
-    move, canMoveBlank, moveBlank, toggleGroup, create,
+    open, openAfterPaint, restoreClosedAfterPaint, canRefresh, refresh,
+    close, closeAfterPaint, closeGroupAfterPaint, closeToRight, closeToRightAfterPaint,
+    pinAccess, setPinned, move, canMoveBlank, moveBlank, toggleGroup, create,
     followStatus(source) {
       if (disposed) return () => {}
       statusSource = source

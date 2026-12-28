@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { concealSessionPin, createTabMenuBridge, menuRowLabel, workspacePinLabels } from '../src/client/tabMenu.ts'
+import { createTabMenuBridge, menuRowLabel } from '../src/client/tabMenu.ts'
 
 function sharedMenus() {
   const contributions = []
@@ -49,7 +49,9 @@ test('tab items join the shared session menu only when a tab opened it', () => {
     source,
     resolve: id => [{ id: 'close-right', label: 'Close ' + id, disabled: !hasRightTab, run() {} }],
   })
+  assert.equal(bridge.isOpen(), false)
   assert.equal(bridge.open('a', 'A', { x: 1, y: 2 }), true)
+  assert.equal(bridge.isOpen(), true)
   const [{ target, point }] = host.opened
   assert.deepEqual(point, { x: 1, y: 2 })
   assert.equal(target.kind, 'session')
@@ -68,6 +70,10 @@ test('tab items join the shared session menu only when a tab opened it', () => {
   const sidebar = { sessionId: 'a', displayTitle: 'A' }
   assert.deepEqual(contribution.observe(sidebar), [])
   assert.deepEqual(host.resolve(sidebar), [])
+  host.setActive({ kind: 'workspace', value: { workspaceId: 'b' } })
+  assert.equal(bridge.isOpen(), true)
+  host.close()
+  assert.equal(bridge.isOpen(), false)
 
   bridge.provide(undefined)
   assert.deepEqual(host.resolve(target.value), [])
@@ -76,101 +82,13 @@ test('tab items join the shared session menu only when a tab opened it', () => {
   assert.equal(bridge.open('a', 'A', { x: 1, y: 2 }), false)
 })
 
-test('pin labels follow the host translation and skip a missing key', () => {
-  const translate = key => ({ 'menu.pinSession': '置顶会话', 'menu.unpinSession': '取消置顶' })[key] ?? key
-  assert.deepEqual(workspacePinLabels(translate), ['置顶会话', '取消置顶'])
-  assert.deepEqual(workspacePinLabels(key => key), [])
-})
-
 test('a menu row label skips the icon and the shortcut', () => {
   const span = (text, extra) => ({ tagName: 'SPAN', textContent: text, querySelector: () => extra ?? null })
   assert.equal(menuRowLabel({ children: [span('', {}), span('重命名'), span('⌘R', {})] }), '重命名')
   assert.equal(menuRowLabel({ children: [] }), '')
 })
 
-test('concealing pin rows settles after one pass and repairs a host re-render', () => {
-  const writes = []
-  // Reflected attributes produce mutation records even when assigned the same value.
-  const tracked = values => new Proxy(values, {
-    set(target, key, value) {
-      writes.push(key)
-      return Reflect.set(target, key, value)
-    },
-  })
-  const ownerDocument = { activeElement: null }
-  const buttons = ['置顶会话', '重命名', '取消置顶'].map(label => tracked({
-    children: [{ tagName: 'SPAN', textContent: label, querySelector: () => null }],
-    parentElement: tracked({ hidden: false, getAttribute: () => null }),
-    disabled: false,
-    focus() { ownerDocument.activeElement = this },
-  }))
-  const [pin, rename, unpin] = buttons
-  const menu = {
-    ownerDocument,
-    querySelectorAll: () => buttons,
-    querySelector: () => buttons.find(button => !button.disabled),
-  }
-  const labels = ['置顶会话', '取消置顶']
-  pin.focus()
-  concealSessionPin(menu, [])
-  assert.deepEqual(writes, [])
-  concealSessionPin(menu, labels)
-  assert.equal(ownerDocument.activeElement, rename)
-  assert.deepEqual(writes, ['hidden', 'disabled', 'hidden', 'disabled'])
-  assert.equal(rename.parentElement.hidden, false)
-  assert.equal(rename.disabled, false)
-  writes.length = 0
-  concealSessionPin(menu, labels)
-  assert.deepEqual(writes, [])
-
-  pin.disabled = false
-  unpin.parentElement.hidden = false
-  writes.length = 0
-  concealSessionPin(menu, labels)
-  assert.deepEqual(writes, ['disabled', 'hidden'])
-  assert.equal(pin.disabled, true)
-  assert.equal(unpin.parentElement.hidden, true)
-})
-
-test('pin concealment runs for a tab menu and not for the sidebar menu', () => {
-  const host = sharedMenus()
-  const watches = []
-  const bridge = createTabMenuBridge({
-    pinLabels: () => ['置顶会话'],
-    watchPin(labels) {
-      const watch = { labels: [...labels()], stopped: false }
-      watches.push(watch)
-      return () => { watch.stopped = true }
-    },
-  })
-  const detach = bridge.attach(host)
-  assert.equal(bridge.isOpen(), false)
-  assert.equal(watches.length, 0)
-
-  host.setActive({ kind: 'session', value: { sessionId: 'a', source: 'dsh-tab-bar' } })
-  assert.equal(bridge.isOpen(), true)
-  assert.equal(watches.length, 1)
-  assert.deepEqual(watches[0].labels, ['置顶会话'])
-
-  host.setActive({ kind: 'session', value: { sessionId: 'a' } })
-  assert.equal(watches[0].stopped, true)
-  assert.equal(watches.length, 1)
-
-  host.setActive({ kind: 'workspace', value: { workspaceId: 'b', path: '/b', displayTitle: 'B' } })
-  assert.equal(bridge.isOpen(), true)
-  assert.equal(watches.length, 1)
-  host.close()
-  assert.equal(bridge.isOpen(), false)
-
-  host.setActive({ kind: 'session', value: { sessionId: 'b', source: 'dsh-tab-bar' } })
-  assert.equal(watches.length, 2)
-  detach()
-  assert.equal(bridge.isOpen(), false)
-  assert.equal(watches[1].stopped, true)
-  assert.equal(host.contributions.length, 0)
-})
-
-function forkMenu(t) {
+function sessionMenuFixture(t, pinController) {
   const captured = new Set()
   let rows = []
   const menu = {
@@ -216,6 +134,10 @@ function forkMenu(t) {
   const open = t.mock.fn()
   const nativeAction = t.mock.fn()
   const bridge = createTabMenuBridge({
+    pin: pinController && {
+      controller: pinController,
+      translate: key => key === 'menu.pinSession' ? '置顶会话' : key,
+    },
     fork: { translate: key => key === 'menu.fork' ? '分叉会话' : key, allowed, create, open, isArchived: () => false },
   })
   const detach = bridge.attach(host)
@@ -230,8 +152,86 @@ function forkMenu(t) {
   return { bridge, host, click, allowed, create, open, nativeAction, pending, detach }
 }
 
+const pinRow = {
+  iconName: 'dsw-icon-pin-outline-regular',
+  children: [{ tagName: 'SPAN', textContent: '置顶会话', querySelector: () => null }],
+}
+
+test('the tab menu starts tracking a pin synchronously and invokes the workspace action once', async t => {
+  const gate = Promise.withResolvers()
+  const setPinned = t.mock.fn(() => gate.promise)
+  const h = sessionMenuFixture(t, { setPinned, pinAccess: () => ({ getSnapshot: () => true }) })
+  h.bridge.open('b', 'B', { x: 1, y: 2 })
+  assert.equal(h.click(pinRow).defaultPrevented, true)
+  assert.deepEqual(setPinned.mock.calls.map(call => call.arguments), [['b', true]])
+  assert.equal(h.bridge.isOpen(), false)
+  assert.equal(h.nativeAction.mock.callCount(), 0)
+  assert.equal(h.create.mock.callCount(), 0)
+  gate.reject(new Error('offline'))
+  await assert.rejects(gate.promise)
+  assert.equal(h.host.notify.mock.calls[0].arguments[0], 'toast.pinFailed')
+  h.detach()
+})
+
+test('sidebar pins, unpin, unavailable actions and ambiguous pin rows stay with DSH', t => {
+  let allowed = false
+  const setPinned = t.mock.fn(async () => {})
+  const h = sessionMenuFixture(t, { setPinned, pinAccess: () => ({ getSnapshot: () => allowed }) })
+  h.bridge.open('b', 'B', { x: 1, y: 2 })
+  assert.equal(h.click(pinRow).defaultPrevented, false)
+  allowed = true
+  for (const override of [
+    { disabled: true }, { ariaDisabled: 'true' }, { iconOwner: 'third-party' },
+    { inContentSlot: true }, { hasSubmenu: true }, { iconName: 'another-icon' },
+    { iconName: 'dsw-icon-pin-fill-regular', children: [{ ...pinRow.children[0], textContent: '取消置顶' }] },
+  ]) assert.equal(h.click({ ...pinRow, ...override }).defaultPrevented, false)
+  assert.equal(h.click(pinRow, [pinRow]).defaultPrevented, false)
+  h.host.setActive({ kind: 'session', value: { sessionId: 'b' } })
+  assert.equal(h.click(pinRow).defaultPrevented, false)
+  h.detach()
+  assert.equal(h.click(pinRow).defaultPrevented, false)
+  assert.equal(setPinned.mock.callCount(), 0)
+})
+
+test('a host without pin tracking keeps the native pin and unpin action exactly once', t => {
+  const h = sessionMenuFixture(t)
+  h.bridge.provide({
+    source: h.host.active,
+    resolve: () => [{ id: 'close-right', label: '关闭右侧标签', run() {} }],
+  })
+  const pinned = new Set()
+  const unregister = h.host.register({
+    id: 'workspace.pin',
+    resolve({ sessionId }) {
+      const unpin = pinned.has(sessionId)
+      return [{
+        id: 'pin', label: unpin ? '取消置顶' : '置顶会话',
+        run: () => unpin ? pinned.delete(sessionId) : pinned.add(sessionId),
+      }]
+    },
+  })
+  const sidebar = { sessionId: 'a', displayTitle: 'A' }
+  for (const label of ['置顶会话', '取消置顶']) {
+    h.bridge.open('a', 'A', { x: 4, y: 5 })
+    const rows = h.host.resolve(h.host.active.getSnapshot().value)
+    assert.deepEqual(rows.map(row => row.id).sort(), ['close-right', 'pin'])
+    const pin = rows.find(row => row.id === 'pin')
+    assert.equal(pin.label, label)
+    h.nativeAction.mock.mockImplementation(pin.run)
+    const row = { children: [{ tagName: 'SPAN', textContent: label, querySelector: () => null }] }
+    assert.equal(h.click(row).defaultPrevented, false)
+    assert.equal(h.host.resolve(sidebar)[0].label, label === '置顶会话' ? '取消置顶' : '置顶会话')
+    h.host.close()
+  }
+  assert.equal(h.nativeAction.mock.callCount(), 2)
+  assert.equal(h.create.mock.callCount(), 0)
+  h.detach()
+  assert.equal(h.host.resolve(sidebar)[0].label, '置顶会话')
+  unregister()
+})
+
 test('only the permitted native row is handled, including on hosts that omit the icon owner', async t => {
-  const h = forkMenu(t)
+  const h = sessionMenuFixture(t)
   h.bridge.open('target-tab', 'Target', { x: 4, y: 5 })
   for (const row of [
     { iconOwner: 'third-party' },
@@ -257,7 +257,7 @@ test('only the permitted native row is handled, including on hosts that omit the
 })
 
 test('a tab fork uses the clicked session and opens exactly the child returned on success', async t => {
-  const h = forkMenu(t)
+  const h = sessionMenuFixture(t)
   h.bridge.open('foreground', 'Current', { x: 1, y: 2 })
   h.bridge.open('background', 'Right-clicked tab', { x: 4, y: 5 })
   assert.equal(h.click().defaultPrevented, true)
@@ -271,7 +271,7 @@ test('a tab fork uses the clicked session and opens exactly the child returned o
 })
 
 test('fork failure leaves the selected session alone and offers to open a source that needs migration', async t => {
-  const h = forkMenu(t)
+  const h = sessionMenuFixture(t)
   h.bridge.open('background', 'Source', { x: 4, y: 5 })
   h.click()
   h.pending.reject(Object.assign(new Error('migration'), { rpcError: { code: 'session/migration-required' } }))
@@ -285,7 +285,7 @@ test('fork failure leaves the selected session alone and offers to open a source
 })
 
 test('sidebar and disabled fork items pass through, and a detached bridge cannot open a pending child', async t => {
-  const h = forkMenu(t)
+  const h = sessionMenuFixture(t)
   h.bridge.open('a', 'A', { x: 1, y: 2 })
   assert.equal(h.click({ disabled: true }).defaultPrevented, false)
   assert.equal(h.click({ ariaDisabled: 'true' }).defaultPrevented, false)

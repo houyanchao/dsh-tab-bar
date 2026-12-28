@@ -498,7 +498,7 @@
   pointer-events: none;
 }
 
-.conversationIcon, .status, .navigationIcon {
+.conversationIcon, .status, .navigationIcon, .tabPin {
   flex: none;
   width: 14px;
   height: 14px;
@@ -550,7 +550,7 @@
   pointer-events: var(--tab-refresh-hit, none);
 }
 
-.item:has(> .refresh) .conversationIcon {
+.item:has(> .refresh) :is(.conversationIcon, .tabPin) {
   opacity: calc(1 - var(--tab-refresh-opacity, 0));
 }
 

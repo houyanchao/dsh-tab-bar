@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createTabController, EMPTY_PANEL_ID, type SessionStatusSource } from './controller.ts'
 import { EmptyPanel } from './EmptyPanel.tsx'
-import { createTabMenuBridge, workspacePinLabels, type HostContextMenus } from './tabMenu.ts'
+import { createTabMenuBridge, type HostContextMenus } from './tabMenu.ts'
 import { TabStrip } from './TabStrip.tsx'
 import { createTimelineInstaller } from './timelineInstaller.ts'
 import { createNavigationTabs } from './navigationTabs.tsx'
@@ -27,7 +27,9 @@ export function apply(ctx: Context): void {
   const updates = monitorPluginUpdates(ctx)
   ctx.slots.inject('main', () => {
     // Register the panel before the controller restores a saved empty view.
-    const removeEmptyPanel = ctx.slots.register({ name: 'main', key: EMPTY_PANEL_ID, locale: NS }, EmptyPanel)
+    const removeEmptyPanel = ctx.slots.register({
+      name: 'main', key: EMPTY_PANEL_ID, locale: NS, inject: () => ({ controller, navigation }),
+    }, EmptyPanel)
     const controller = createTabController(ctx, navigation)
     const status = ctx.inject(['uiSession'], inner => {
       // Early 0.2 exposes the table directly. Later hosts manage it as a separate service.
@@ -45,11 +47,10 @@ export function apply(ctx: Context): void {
         })
       }
     })
-    // Without the shared menu (0.1), the strip falls back to its own two-item menu.
+    // Without the shared menu (0.1), the strip falls back to its own menu.
     const workspaceText = ctx.locale.bind('workspace')
     const menu = createTabMenuBridge({
-      // Pin sorts a sidebar list. A tab has no pinned position, so that item stays off this menu.
-      pinLabels: () => workspacePinLabels(workspaceText),
+      pin: { controller, translate: workspaceText },
       fork: {
         translate: workspaceText,
         allowed: id => ctx.get('remoteAccess')?.source('session', id, 'session/fork').getSnapshot() === true,

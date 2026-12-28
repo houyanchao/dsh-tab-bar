@@ -3,9 +3,10 @@ import { createPortal, flushSync } from 'react-dom'
 import { Menu, relativeTime, StateDot, Toast, type MenuItem } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { PropsRuntime, Translate } from '@deepseek-ai/dsh-client-ui-slots'
-import { EMPTY_PANEL_ID, type SessionTab, type TabController, type TabSnapshot } from './controller.ts'
+import { canBulkClose, EMPTY_PANEL_ID, type SessionTab, type TabController, type TabSnapshot } from './controller.ts'
 import type { TabKey } from './locales.ts'
 import { TaskCenter } from './TaskCenter.tsx'
+import { PinIcon } from './PinIcon.tsx'
 import { tabState, taskDotStates, taskGroup } from './taskGroups.ts'
 import { AboutButton } from './AboutDialog.tsx'
 import { NavigationIcon, type NavigationTab, type NavigationTabs } from './navigationTabs.tsx'
@@ -305,6 +306,10 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     id: panelId(panel), title: panel.title, running: false, workspaceId: '', panel,
   }))
   const collapsed = new Set(collapsedWorkspaceIds)
+  const selectedSession = tabs.find(tab => tab.id === selectedTabId)
+  const selectedInCollapsedGroup = !!selectedSession && collapsed.has(selectedSession.workspaceId)
+  const groupPins = selectedSession && tabs.reduce((n, tab) =>
+    tab.pinned && tab.workspaceId === selectedSession.workspaceId ? n + 1 : n, 0)
   const visibleTabs: StripTab[] = [...tabs.filter(tab => tab.id === selectedTabId || !collapsed.has(tab.workspaceId)), ...displayedPanels]
   const scroller = useRef<HTMLDivElement>(null)
   const createButton = useRef<HTMLButtonElement>(null)
@@ -499,6 +504,8 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     node.style.right = `${Math.round(document.documentElement.clientWidth - anchor.right + 8)}px`
   }, [visibleError])
 
+  // A selection can paint before the host expands its group. Reveal it again
+  // when its siblings appear, or a sidebar pin moves it past the viewport.
   useLayoutEffect(() => {
     const list = scroller.current
     const actions = rightActions.current
@@ -542,7 +549,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [selectedTabId, isCreatingTabSelected, mount, attachment, releaseCloseWidth, stopWidthAnimation])
+  }, [selectedTabId, selectedInCollapsedGroup, selectedSession?.pinned, groupPins, isCreatingTabSelected, mount, attachment, releaseCloseWidth, stopWidthAnimation])
 
   // Hover can change the scrollable width without resizing the viewport.
   useLayoutEffect(() => {
@@ -754,6 +761,14 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     }
   }
 
+  async function setPinned(id: string, pinned: boolean): Promise<void> {
+    hideHint()
+    releaseCloseWidth()
+    setError(null)
+    try { await controller.setPinned(id, pinned) }
+    catch { setError('error.pin') }
+  }
+
   const refresh = async (id: string): Promise<void> => {
     if (refreshing.has(id) || !controller.canRefresh(id)) return
     hideHint()
@@ -890,13 +905,13 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     try { await controller.closeToRightAfterPaint(id, sameGroup, afterPaint) } catch { setError('error.close') }
   }
 
-  const tabMenuActions = (id: string): TabMenuAction[] => {
+  const tabMenuActions = (id: string, fallback = false): TabMenuAction[] => {
     const { tabs: current, restoringTabIds } = controller.getSnapshot()
     const index = current.findIndex(tab => tab.id === id)
     const tab = current[index]
     if (!tab) return []
-    const right = current.slice(index + 1).filter(tab => !restoringTabIds?.has(tab.id))
-    return [
+    const right = current.slice(index + 1).filter(tab => canBulkClose(tab) && !restoringTabIds?.has(tab.id))
+    const actions: TabMenuAction[] = [
       {
         id: 'close-right', label: t('menu.closeRight'), disabled: !right.length, separatorBefore: true,
         run: () => closeToRight(id, false),
@@ -907,6 +922,12 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
         run: () => closeToRight(id, true),
       },
     ]
+    // The shared session menu already owns the pin command and its grants.
+    if (fallback && controller.pinAccess(id, !tab.pinned).getSnapshot()) actions.unshift({
+      id: 'toggle-pin', label: t(tab.pinned ? 'tabs.unpin' : 'tabs.pin'), disabled: tab.pinPending,
+      run: () => setPinned(id, !tab.pinned),
+    })
+    return actions
   }
   useLayoutEffect(() => {
     menuBridge.provide({ source: controller, resolve: tabMenuActions })
@@ -935,7 +956,8 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       event.stopPropagation()
       const to = index + (event.key === previous ? -1 : 1)
       const neighbor = visibleTabs[to]
-      if (!neighbor || neighbor.workspaceId !== tab.workspaceId || Boolean(neighbor.panel) !== Boolean(tab.panel)) return
+      if (!neighbor || neighbor.workspaceId !== tab.workspaceId || neighbor.pinned !== tab.pinned
+        || Boolean(neighbor.panel) !== Boolean(tab.panel)) return
       pendingFocus.current = tab.id
       if (tab.panel && neighbor.panel) navigation.move(tab.panel.id, neighbor.panel.id)
       else controller.move(tab.id, allTabs.indexOf(neighbor))
@@ -1018,7 +1040,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           return
         }
         const current = controller.getSnapshot().tabs
-        const target = tabs.filter(candidate => candidate.workspaceId === tab.workspaceId)[toIndex]
+        const target = tabs.filter(candidate => candidate.workspaceId === tab.workspaceId && candidate.pinned === tab.pinned)[toIndex]
         const index = target ? current.findIndex(candidate => candidate.id === target.id) : -1
         if (index < 0) return
         flushSync(() => {
@@ -1033,7 +1055,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
   const visibleIndices = new Map(visibleTabs.map((tab, index) => [tab.id, index]))
   const focusable = (focusedId !== null && visibleIndices.has(focusedId) ? focusedId : null)
     ?? selectedTabId ?? visibleTabs[0]?.id
-  const menuActions = menu ? tabMenuActions(menu.tabId) : []
+  const menuActions = menu ? tabMenuActions(menu.tabId, true) : []
   const menuItems: MenuItem[] | null = menuActions.length
     ? menuActions.map(({ id, label, disabled }) => ({ id, label, ...(disabled && { disabled }) }))
     : null
@@ -1075,7 +1097,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     const refreshLabel = t(reloading ? 'tab.refreshing' : 'tab.refresh')
     const state = tabState(tab)
     const group = state && taskGroup(state)
-    const label = state ? `${accessibleTitle} · ${t(statusLabels[state])}` : accessibleTitle
+    const label = [accessibleTitle, tab.pinned && t('tabs.pinned'), state && t(statusLabels[state])].filter(Boolean).join(' · ')
     return (
       <div className={css.item} role="presentation" key={tab.id} style={groupStyle}
         ref={node => { if (node) node.inert = motion === 'out' }}
@@ -1083,6 +1105,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
         data-grouped={Boolean(tab.workspaceId) || undefined}
         data-tab-workspace={tab.panel ? undefined : tab.workspaceId}
         data-tab-panel={tab.panel?.id}
+        data-pinned={tab.pinned}
         data-active={active || undefined} data-running={running || undefined} data-unread={tab.unread}
         onMouseDown={event => { if (event.button === 1) event.preventDefault() }}
         onContextMenu={tab.panel ? undefined : event => openMenu(event, tab.id, title)}
@@ -1107,7 +1130,9 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           onFocus={event => { setFocusedId(tab.id); details?.onFocus?.(event) }}
           onClick={() => open(tab.id)} onKeyDown={e => navigate(e, index)}
         >
-          {tab.panel ? <NavigationIcon title={title} active={active} /> : group === 'pending' || group === 'running' ? (
+          {tab.panel ? <NavigationIcon title={title} active={active} /> : tab.pinned ? (
+            <PinIcon className={css.tabPin} />
+          ) : group === 'pending' || group === 'running' ? (
             <span className={css.status} data-dsh-tab-bar={group === 'running' ? 'running' : undefined}>
               <StateDot state={taskDotStates[group]} />
             </span>
@@ -1115,7 +1140,8 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
             <ConversationIcon />
           )}
           <span className={css.tabCaption}>
-            {(group === 'done' || group === 'failed') && <StateDot className={css.unread} state={taskDotStates[group]} />}
+            {group && (tab.pinned || group === 'done' || group === 'failed') &&
+              <StateDot className={css.unread} state={taskDotStates[group]} />}
             {tab.panel ? <span className={css.title}>{title}</span> : <FadingLabel className={css.title}>{title}</FadingLabel>}
           </span>
         </button>

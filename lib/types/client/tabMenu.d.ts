@@ -1,6 +1,5 @@
 /** Bridges the tab strip to the 0.2 shared context menu, whose session items match the sidebar's. */
-/** Pin and unpin labels in the active language. An untranslated key is left out. */
-export declare function workspacePinLabels(translate: (key: string) => string): readonly string[];
+import type { TabController } from './controller.ts';
 interface RowChild {
     readonly tagName: string;
     readonly textContent: string | null;
@@ -10,8 +9,6 @@ interface RowChild {
 export declare function menuRowLabel(button: {
     readonly children: Iterable<RowChild>;
 }): string;
-/** Hide the host's pin actions and keep keyboard focus on a usable menu item. */
-export declare function concealSessionPin(menu: Element, labels: readonly string[]): void;
 interface TabFork {
     translate(key: string): string;
     allowed(sessionId: string): boolean;
@@ -74,10 +71,10 @@ export interface HostContextMenus {
 }
 export interface TabMenuOptions {
     fork?: TabFork;
-    /** Current host labels for pin and unpin. An untranslated key is ignored. */
-    pinLabels?: () => readonly string[];
-    /** Replaces menu observation in tests. */
-    watchPin?: (labels: () => readonly string[]) => () => void;
+    pin?: {
+        translate(key: string): string;
+        controller: Pick<TabController, 'pinAccess' | 'setPinned'>;
+    };
 }
 export interface TabMenuBridge {
     /** Prevent a group hover preview from covering an active host menu. */

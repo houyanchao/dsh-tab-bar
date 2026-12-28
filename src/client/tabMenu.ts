@@ -1,15 +1,7 @@
 /** Bridges the tab strip to the 0.2 shared context menu, whose session items match the sidebar's. */
+import type { TabController } from './controller.ts'
 
 const SOURCE = 'dsh-tab-bar'
-const PIN_KEYS = ['menu.pinSession', 'menu.unpinSession'] as const
-
-/** Pin and unpin labels in the active language. An untranslated key is left out. */
-export function workspacePinLabels(translate: (key: string) => string): readonly string[] {
-  return PIN_KEYS.flatMap(key => {
-    const label = translate(key)
-    return label === key ? [] : [label]
-  })
-}
 
 interface RowChild {
   readonly tagName: string
@@ -28,73 +20,6 @@ export function menuRowLabel(button: { readonly children: Iterable<RowChild> }):
   return ''
 }
 
-/** Hide the host's pin actions and keep keyboard focus on a usable menu item. */
-export function concealSessionPin(menu: Element, labels: readonly string[]): void {
-  if (!labels.length) return
-  const focused = menu.ownerDocument.activeElement
-  let moveFocus = false
-  for (const button of menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')) {
-    if (!labels.includes(menuRowLabel(button))) continue
-    if (button === focused) moveFocus = true
-    // The observer also receives our own reflected attribute writes.
-    const row = button.parentElement
-    if (row && row.getAttribute('role') !== 'menu' && !row.hidden) row.hidden = true
-    if (!button.disabled) button.disabled = true
-  }
-  if (moveFocus) {
-    menu.querySelector<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true })
-  }
-}
-
-/**
- * The shared popup cannot drop another plugin's item, and action ids never reach the DOM.
- * Hide pin by the label the host rendered. The body observer lives only while a tab menu is
- * the active popup: the menu mounts a moment later, and a later render replaces its node.
- */
-function watchSessionPin(labels: () => readonly string[]): () => void {
-  if (typeof document === 'undefined' || document.body === null) return () => {}
-  let current: Element | undefined
-  let rows: MutationObserver | undefined
-  let frame = 0
-  const apply = (): void => {
-    const menu = document.querySelector('[role="menu"][data-context-menu]')
-    if (menu !== current) {
-      rows?.disconnect()
-      rows = undefined
-      current = menu ?? undefined
-      if (menu) {
-        // React clears `disabled` on its own render. Re-apply before the next key press.
-        rows = new MutationObserver(apply)
-        rows.observe(menu, { attributes: true, subtree: true, attributeFilter: ['disabled', 'hidden'] })
-      }
-    }
-    if (menu) concealSessionPin(menu, labels())
-  }
-  // Once the popup is mounted, streaming tokens only schedule one pass per frame.
-  // A missing or replaced popup is handled in this turn, before paint.
-  const schedule = (): void => {
-    if (!current?.isConnected) {
-      if (frame) cancelAnimationFrame(frame)
-      frame = 0
-      apply()
-      return
-    }
-    if (frame) return
-    frame = requestAnimationFrame(() => {
-      frame = 0
-      apply()
-    })
-  }
-  apply()
-  const structure = new MutationObserver(schedule)
-  structure.observe(document.body, { childList: true, subtree: true })
-  return () => {
-    if (frame) cancelAnimationFrame(frame)
-    structure.disconnect()
-    rows?.disconnect()
-  }
-}
-
 interface TabFork {
   translate(key: string): string
   allowed(sessionId: string): boolean
@@ -103,9 +28,9 @@ interface TabFork {
   isArchived(sessionId: string): boolean
 }
 
-/** The host owns the menu row and its permissions. Only a tab-originated activation opens the result. */
-function listenForTabFork(
-  sourceId: string, fork: TabFork, menus: HostContextMenus, lifetime: AbortSignal,
+/** Only tab-originated commands need the strip's pending pin and fork placement logic. */
+function listenForTabAction(
+  sourceId: string, options: TabMenuOptions, menus: HostContextMenus, lifetime: AbortSignal,
 ): () => void {
   if (typeof document === 'undefined') return () => {}
   const opener = document.activeElement
@@ -114,27 +39,38 @@ function listenForTabFork(
     const menu = button?.closest('[role="menu"]')
     if (!button || !menu?.hasAttribute('data-context-menu') || button.disabled
       || button.getAttribute('aria-disabled') === 'true' || button.closest('[hidden], [inert]')) return
-    const label = fork.translate('menu.fork')
-    if (menuRowLabel(button) !== label || !fork.allowed(sourceId)) return
+    const label = menuRowLabel(button)
+    const { fork, pin } = options
+    const pinning = pin && label === pin.translate('menu.pinSession')
+    if (pinning) {
+      if (!pin.controller.pinAccess(sourceId, true).getSnapshot()) return
+    } else if (!fork || label !== fork.translate('menu.fork') || !fork.allowed(sourceId)) return
+    const glyph = pinning ? 'dsw-icon-pin-outline-regular' : 'dsw-icon-branch-outline-regular'
     // The host omits action IDs from the DOM. Leave ambiguous or extension-owned rows to their owners.
     const candidates = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')].filter(row => {
       if (menuRowLabel(row) !== label || row.hasAttribute('aria-haspopup') || row.closest('[data-slot="contextMenu.content"]')) return false
       const icon = row.querySelector('[data-slot="contextMenu.icon"]')
-      if (!icon?.querySelector('svg[data-icon="dsw-icon-branch-outline-regular"]')) return false
+      if (!icon?.querySelector(`svg[data-icon="${glyph}"]`)) return false
       const owner = icon.getAttribute('data-plugin') // Older renderers omit the owner attribute.
       return owner === null || owner === '@deepseek-ai/dsh-client-ui-workspace'
     })
     if (candidates.length !== 1 || candidates[0] !== button) return
-    // Pointer and keyboard selection both dispatch click. The native action would fork a second time.
+    // Pointer and keyboard selection both dispatch click. Call the host exactly once.
     event.preventDefault()
     event.stopPropagation()
     menus.close()
     if (opener instanceof HTMLElement && opener.isConnected && menu.contains(document.activeElement)) {
       opener.focus({ preventScroll: true })
     }
-    void openFork()
+    if (pinning) {
+      // DSH's menu discards the request promise. Track it through the same workspace
+      // API as the sidebar so bulk close can protect the tab until the feed catches up.
+      void pin.controller.setPinned(sourceId, true).catch(() => {
+        if (!lifetime.aborted) menus.notify(pin.translate('toast.pinFailed'))
+      })
+    } else if (fork) void openFork(fork)
   }
-  async function openFork(): Promise<void> {
+  async function openFork(fork: TabFork): Promise<void> {
     try {
       // onCreated can fire before title or workspace attachment succeeds. Wait for the final child ID.
       const childId = await fork.create(sourceId)
@@ -199,10 +135,10 @@ export interface HostContextMenus {
 
 export interface TabMenuOptions {
   fork?: TabFork
-  /** Current host labels for pin and unpin. An untranslated key is ignored. */
-  pinLabels?: () => readonly string[]
-  /** Replaces menu observation in tests. */
-  watchPin?: (labels: () => readonly string[]) => () => void
+  pin?: {
+    translate(key: string): string
+    controller: Pick<TabController, 'pinAccess' | 'setPinned'>
+  }
 }
 
 export interface TabMenuBridge {
@@ -238,23 +174,20 @@ export function createTabMenuBridge(options?: TabMenuOptions): TabMenuBridge {
           ? provider.resolve(target.sessionId).map(action => ({ ...action, afterContent: true }))
           : [],
       })
-      let stopWatch = (): void => {}
+      const actions = options?.fork || options?.pin ? options : undefined
+      let stopListening: (() => void) | undefined
       const follow = (): void => {
-        stopWatch()
-        stopWatch = () => {}
+        stopListening?.()
         const current = service.active?.getSnapshot()
-        if (current?.kind !== 'session' || current.value.source !== SOURCE) return
-        const stopPin = options?.pinLabels && (options.watchPin ?? watchSessionPin)(options.pinLabels)
-        const stopFork = options?.fork && current.value.sessionId
-          ? listenForTabFork(current.value.sessionId, options.fork, service, lifetime.signal) : undefined
-        stopWatch = () => { stopPin?.(); stopFork?.() }
+        stopListening = actions && current?.kind === 'session' && current.value.source === SOURCE && current.value.sessionId
+          ? listenForTabAction(current.value.sessionId, actions, service, lifetime.signal) : undefined
       }
-      const unsubscribe = service.active?.subscribe(follow) ?? (() => {})
+      const unsubscribe = actions && service.active?.subscribe(follow)
       follow()
       return () => {
         lifetime.abort()
-        stopWatch()
-        unsubscribe()
+        stopListening?.()
+        unsubscribe?.()
         unregister()
         if (host === service) host = undefined
       }

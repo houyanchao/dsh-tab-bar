@@ -13,9 +13,14 @@ export interface SessionTab {
     readonly subagentRunning?: boolean;
     readonly pendingInteraction?: 'approval' | 'plan-review' | 'question';
     readonly workspaceId: string;
+    readonly pinned?: true;
+    readonly pinPending?: true;
     /** An unread completion or a session the user marked unread. */
     readonly unread?: 'done' | 'failed';
 }
+export type ClosedTab = Pick<SessionTab, 'id' | 'title' | 'workspaceId' | 'pinned'>;
+/** A pin request can still succeed while the user closes the rest of a group. */
+export declare function canBulkClose(tab: SessionTab): boolean;
 interface PendingInteraction {
     readonly kind: string;
     readonly key?: string;
@@ -52,6 +57,13 @@ export interface TabSnapshot {
     readonly restoringTabIds: ReadonlySet<string> | null;
     readonly restoringPanelIds: ReadonlySet<string> | null;
     readonly tabs: readonly SessionTab[];
+    /** Window-local entries for the empty page, newest gesture first. */
+    readonly recentlyClosed: readonly ClosedTab[];
+    /** Newest gesture with at least two entries left in the history. */
+    readonly lastClosedBatch: {
+        readonly id: symbol;
+        readonly size: number;
+    } | null;
     readonly activeId: string | null;
     /** The session requested from the tab strip before the host switches pages. */
     readonly pendingSelectionId?: string;
@@ -76,16 +88,20 @@ export interface TabController {
     observePanel(id: string | null): void;
     beginPanelNavigation(): AbortSignal;
     selectPanel(id: string | null): void;
-    /** A newly forked session opens immediately after its source tab, if still open. */
+    /** A fork opens after its source, respecting the workspace's pinned section. */
     open(id: string, forkedFrom?: string): void;
     openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>;
+    restoreClosedAfterPaint(target: string | symbol, afterPaint: () => Promise<void>): Promise<void>;
+    /** Permission for the requested sidebar action, including host capability. */
+    pinAccess(id: string, pinned: boolean): Observable<boolean>;
+    setPinned(id: string, pinned: boolean): Promise<void>;
     canRefresh(id: string): boolean;
     refresh(id: string): Promise<void>;
     close(id: string): void;
     closeAfterPaint(id: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>;
-    /** Close the workspace's open tabs, including those hidden by its collapsed header. */
+    /** Close the workspace's unpinned tabs, including those hidden by its collapsed header. */
     closeGroupAfterPaint(workspaceId: string, afterPaint: () => Promise<void>, remainingPanel?: string | null): Promise<void>;
-    /** Close every tab after `id` in strip order, or only those in its own group. */
+    /** Close unpinned tabs after `id` in strip order, or only those in its own group. */
     closeToRight(id: string, sameGroup: boolean): void;
     closeToRightAfterPaint(id: string, sameGroup: boolean, afterPaint: () => Promise<void>): Promise<void>;
     move(id: string, toIndex: number): void;

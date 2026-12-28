@@ -53,9 +53,10 @@ function dragRail(t, items) {
     getBoundingClientRect: () => ({ left: 0, right: 600, top: 0, bottom: 40 }),
     dataset: {}, clientWidth: 600, scrollWidth: 600, scrollLeft: 0, isConnected: true,
   })
-  rail.children = items.map(({ dataset, left, width = 100 }) => ({
+  rail.children = items.map(({ dataset, left, width = 100, sessionId }) => ({
     dataset,
-    querySelector: () => null,
+    querySelector: () => sessionId ? { dataset: { sessionId } } : null,
+    setAttribute() {}, removeAttribute() {},
     getBoundingClientRect: () => ({ left, width }),
     style: { removeProperty(key) { delete this[key] } },
     parentElement: rail, isConnected: true,
@@ -194,14 +195,97 @@ test('the first slot extends across the workspace heading and its gap', t => {
   }
 })
 
+test('a drag over the pin boundary lands at the edge of its own section', t => {
+  const { items, press } = dragRail(t, [
+    { dataset: { workspaceId: 'A' }, left: 0, width: 50 },
+    ...[50, 150].map(left => ({ dataset: { tabWorkspace: 'A', pinned: 'true' }, left })),
+    ...[250, 350].map(left => ({ dataset: { tabWorkspace: 'A' }, left })),
+  ])
+  const pinned = press(1, 100)
+  pinned.move(400)
+  assert.equal(items[1].style.transform, 'translateX(100px)')
+  assert.equal(items[2].style.transform, 'translateX(-100px)')
+  assert.equal(items[3].style.transform, undefined)
+  pinned.release(400)
+  assert.deepEqual(pinned.commits, [1])
+
+  // Even a draft that can move across workspaces respects its own pins.
+  const normal = press(4, 400, { workspaceAt: () => undefined })
+  normal.move(100)
+  assert.equal(items[4].style.transform, 'translateX(-100px)')
+  assert.equal(items[3].style.transform, 'translateX(100px)')
+  assert.equal(items[2].style.transform, undefined)
+  normal.release(25)
+  assert.deepEqual(normal.commits, [0])
+})
+
+test('a pin change before release invalidates the measured peer indexes', t => {
+  const { items, press } = workspaceTabs(t)
+  const drag = press(3, 325)
+  drag.move(120)
+  items[1].dataset.pinned = 'true'
+  drag.release(120)
+  assert.deepEqual(drag.commits, [])
+  assert.equal(items[1].style.transform, undefined)
+  assert.equal(items[3].dataset.dragging, undefined)
+})
+
+test('cross-workspace drafts preview the same pin boundary that receives the drop', t => {
+  const { items, press } = dragRail(t, [
+    { dataset: { tabWorkspace: 'A' }, left: 0, sessionId: 'draft' },
+    { dataset: { workspaceId: 'B' }, left: 100, width: 50 },
+    { dataset: { tabWorkspace: 'B', pinned: 'true' }, left: 150, sessionId: 'pin' },
+    { dataset: { tabWorkspace: 'B' }, left: 250, sessionId: 'normal' },
+  ])
+  const drops = []
+  const options = {
+    workspaceAt: () => ({ id: 'B', element: items[1] }),
+    onWorkspaceCommit: async (id, _left, beforeId, clear) => { drops.push([id, beforeId]); clear() },
+  }
+  for (const [x, pinned] of [[110, false], [160, false], [160, true]]) {
+    if (pinned) items[0].dataset.pinned = 'true'
+    const drag = press(0, 50, options)
+    drag.move(x)
+    assert.equal(items[2].style.transform, 'translateX(-100px)')
+    assert.equal(items[3].style.transform, '')
+    drag.release(x)
+    assert.deepEqual(drops.pop(), ['B', 'normal'])
+  }
+  // Even a pinned draft becomes a new, ordinary session in the target workspace.
+  const drag = press(0, 50, options)
+  drag.move(340)
+  assert.equal(items[3].style.transform, 'translateX(-100px)')
+  drag.release(340)
+  assert.deepEqual(drops.pop(), ['B', null])
+})
+
+test('leaving another workspace clears its preview before the local drop', t => {
+  const { items, press } = dragRail(t, [
+    { dataset: { tabWorkspace: 'A', pinned: 'true' }, left: 0, sessionId: 'pin' },
+    { dataset: { tabWorkspace: 'A' }, left: 100, sessionId: 'draft' },
+    { dataset: { tabWorkspace: 'A' }, left: 200, sessionId: 'peer' },
+    { dataset: { workspaceId: 'B' }, left: 300, width: 50 },
+    { dataset: { tabWorkspace: 'B', pinned: 'true' }, left: 350, sessionId: 'only-pin' },
+  ])
+  const drag = press(1, 150, {
+    workspaceAt: x => x >= 300 ? { id: 'B', element: items[3] } : undefined,
+  })
+  drag.move(320)
+  assert.equal(items[4].style.transform, 'translateX(-100px)')
+  drag.move(240)
+  assert.equal(items[3].style.transform, undefined)
+  assert.equal(items[4].style.transform, undefined)
+  assert.equal(items[2].style.transform, 'translateX(-100px)')
+  drag.release(240)
+  assert.deepEqual(drag.commits, [1])
+})
+
 function previewWorkspaceDrop(t) {
   const { items, press, notifyResize } = dragRail(t, [
     { dataset: { tabWorkspace: 'W1' }, left: 0 },
     { dataset: { tabWorkspace: 'W2' }, left: 100 },
   ])
   const [source, target] = items
-  target.setAttribute = () => {}
-  target.removeAttribute = () => {}
   const drops = []
   const drag = press(0, 50, {
     workspaceAt: (_x, _y, hit) => hit === target ? { id: 'W2', element: target } : undefined,

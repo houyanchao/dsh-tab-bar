@@ -3,7 +3,7 @@ import { createPortal, flushSync } from 'react-dom'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SessionTab, TabController } from './controller.ts'
+import { canBulkClose, type SessionTab, type TabController } from './controller.ts'
 import type { TabKey } from './locales.ts'
 import { hiddenTaskGroup, taskDotStates, taskGroup, taskLabels } from './taskGroups.ts'
 import { resolveWorkspaceIcons } from './workspaceIcons.ts'
@@ -159,6 +159,7 @@ Pick<WorkspaceGroupProps, 'controller' | 'workspaceId' | 'openTabs' | 'activeId'
 export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContextMenuOpen, openTabs, collapsed, activeId, creating, controller, t, previewOpen,
   setPreviewOpen, onHover, onToggle, onCloseGroup, onOpen, onCreate }: WorkspaceGroupProps) {
   const count = openTabs.length
+  const closable = openTabs.reduce((n, tab) => canBulkClose(tab) ? n + 1 : n, 0)
   const hiddenGroup = collapsed ? hiddenTaskGroup(openTabs, activeId) : undefined
   const [hovered, setHovered] = useState(false)
   const anchor = useRef<HTMLButtonElement>(null)
@@ -292,7 +293,7 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
   }
 
   const action = collapsed ? t('group.expand', { name, count: String(count) }) : t('group.collapse', { name })
-  const closeLabel = t('group.close', { name, count: String(count) })
+  const closeLabel = t(closable === count ? 'group.close' : 'group.closeUnpinned', { name, count: String(closable) })
   const previewKeys: TriggerProps = {
     onKeyDown(event) {
       if (event.key !== 'ArrowDown') return
@@ -340,7 +341,7 @@ export function WorkspaceGroup({ workspaceId, name, path, contextMenu, isContext
           </span>
         </span>
       </button>
-      {count > 0 && <span className={tabs.groupCloseSlot} data-visible={hovered || undefined}>
+      {closable > 0 && <span className={tabs.groupCloseSlot} data-visible={hovered || undefined}>
         <button className={tabs.groupClose} type="button" data-dsh-tab-bar="group-close"
           title={closeLabel} aria-label={closeLabel}
           onPointerEnter={event => {

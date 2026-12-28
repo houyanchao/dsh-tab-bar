@@ -56,6 +56,7 @@ export function startTabPointerDrag(
   event: PointerEvent, list: HTMLElement, item: HTMLElement, options: TabDragOptions,
 ): () => void {
   const { tabWorkspace, tabPanel } = item.dataset
+  const pinned = item.dataset.pinned !== undefined
   if (!event.isPrimary || event.button !== 0 || !['mouse', 'pen'].includes(event.pointerType)
     || event.ctrlKey || item.parentElement !== list || (tabWorkspace === undefined && tabPanel === undefined)) return () => {}
 
@@ -64,17 +65,22 @@ export function startTabPointerDrag(
     node: child as HTMLElement,
     workspace: (child as HTMLElement).dataset.tabWorkspace,
     panel: (child as HTMLElement).dataset.tabPanel,
+    pinned: (child as HTMLElement).dataset.pinned !== undefined,
     sessionId: child.querySelector<HTMLElement>('[role="tab"]')?.dataset.sessionId,
     left: 0,
     width: 0,
   }))
-  const isPeer = (sibling: (typeof siblings)[number]) =>
-    tabPanel === undefined ? sibling.workspace === tabWorkspace : sibling.panel !== undefined
+  // Keep the whole workspace as the drop zone, but only move peers on the
+  // same side of its pin boundary. Dragging past it lands at the nearest edge.
+  const workspace = siblings.filter(sibling =>
+    tabPanel === undefined ? sibling.workspace === tabWorkspace : sibling.panel !== undefined)
+  const group = workspace.filter(sibling => sibling.pinned === pinned)
   const sourceIndex = siblings.findIndex(sibling => sibling.node === item)
-  const group = siblings.filter(isPeer)
   if (group.length < 2 && !options.workspaceAt) return () => {}
-  const preceding = siblings[group[0]!.index - 1]
+  const preceding = siblings[workspace[0]!.index - 1]
   const groupHeading = tabWorkspace !== undefined && preceding?.node.dataset.workspaceId === tabWorkspace ? preceding : undefined
+  const workspaceStart = groupHeading ?? workspace[0]!
+  const workspaceEnd = workspace[workspace.length - 1]!
   const from = group.indexOf(siblings[sourceIndex]!)
   const pointer = event.pointerId
   const startX = event.clientX
@@ -98,6 +104,7 @@ export function startTabPointerDrag(
   let maxScroll = 0
   let tabStep = 0
   const workspaceHeaders = new Map<string, HTMLElement>()
+  const workspaceSlots = new Map<string, { first: number, pinEnd: number }>()
   let slots: { left: number; width: number; landing: number }[] = []
   let destination = from
   let insertion = -1
@@ -106,8 +113,9 @@ export function startTabPointerDrag(
   let workspaceTarget: ReturnType<NonNullable<TabDragOptions['workspaceAt']>>
 
   const sameList = () => list.isConnected && list.children.length === siblings.length
-    && siblings.every(({ node, workspace, panel }, index) =>
-      list.children[index] === node && node.dataset.tabWorkspace === workspace && node.dataset.tabPanel === panel)
+    && siblings.every(({ node, workspace, panel, pinned }, index) =>
+      list.children[index] === node && node.dataset.tabWorkspace === workspace
+      && node.dataset.tabPanel === panel && (node.dataset.pinned !== undefined) === pinned)
   const overRail = (clientY: number, rail = list.getBoundingClientRect()) =>
     clientY >= rail.top - 24 && clientY <= rail.bottom + 24
 
@@ -163,7 +171,7 @@ export function startTabPointerDrag(
     workspaceTarget = nextWorkspace
     const source = slots[from]!
     const pointerInGroup = x >= rail.left && x <= rail.right
-      && contentX >= (groupHeading?.left ?? first.left) && contentX < last.left + last.width
+      && contentX >= workspaceStart.left && contentX < workspaceEnd.left + workspaceEnd.width
     // Tool tabs clamp to their own region. A conversation drop outside its
     // group must resolve to another workspace or cancel.
     const overSourceGroup = railHit?.workspace === tabWorkspace || railHit?.node.dataset.workspaceId === tabWorkspace
@@ -174,7 +182,7 @@ export function startTabPointerDrag(
     if (phase === 'release' && canSortWithinGroup && destination !== from) return
     const pointerLeft = contentX - grabFraction * source.width
     let left = source.left
-    if (options.workspaceAt) {
+    if (options.workspaceAt && (!canSortWithinGroup || group.length === workspace.length)) {
       // The same tab follows the pointer across group headings and gaps.
       left = clamp(pointerLeft, list.scrollLeft, list.scrollLeft + Math.max(0, viewportWidth - source.width))
     } else if (canSortWithinGroup) {
@@ -202,9 +210,9 @@ export function startTabPointerDrag(
     if (nextWorkspace) {
       const hovered = railHit?.workspace === nextWorkspace.id && railHit.sessionId ? railHit : undefined
       // The heading and the leading half of the first tab share one insertion slot.
-      const anchor = hovered ?? siblings.find(s => s.workspace === nextWorkspace.id && s.sessionId)
-      if (anchor) {
-        targetSlot = anchor.index
+      const range = workspaceSlots.get(nextWorkspace.id)
+      if (range) {
+        targetSlot = hovered?.index ?? range.first
         if (hovered) {
           // Once the gap opens, require a deliberate crossing to reverse the transition.
           const margin = Math.min(8, hovered.width / 8)
@@ -213,11 +221,19 @@ export function startTabPointerDrag(
           if (sameWorkspace && insertion === targetSlot + 1) midpoint -= margin
           if (contentX > midpoint) targetSlot++
         }
+        // Moving a blank creates a different session. Its source pin stays with DSH.
+        targetSlot = Math.max(targetSlot, range.pinEnd)
         const following = siblings[targetSlot]
         beforeId = following?.workspace === nextWorkspace.id ? following.sessionId ?? null : null
       }
     }
     if (next === destination && targetSlot === insertion) return
+    if (insertion >= 0 && targetSlot < 0) {
+      // Returning to the source also releases any shifted headers and pinned neighbors.
+      for (const { node } of siblings) {
+        if (node !== item) node.style.removeProperty('transform')
+      }
+    }
     destination = next
     insertion = targetSlot
     if (targetSlot >= 0) {
@@ -227,9 +243,6 @@ export function startTabPointerDrag(
         node.style.transform = shift ? `translateX(${shift}px)` : ''
       }
       return
-    }
-    for (const sibling of siblings) {
-      if (!isPeer(sibling)) sibling.node.style.removeProperty('transform')
     }
     for (let i = 0; i < group.length; i++) {
       if (i === from) continue
@@ -273,6 +286,11 @@ export function startTabPointerDrag(
       sibling.width = rect.width
       const workspaceId = sibling.node.dataset.workspaceId
       if (workspaceId) workspaceHeaders.set(workspaceId, sibling.node)
+      if (options.workspaceAt && sibling.workspace && sibling.sessionId) {
+        const range = workspaceSlots.get(sibling.workspace) ?? { first: sibling.index, pinEnd: sibling.index }
+        if (sibling.pinned) range.pinEnd = sibling.index + 1
+        workspaceSlots.set(sibling.workspace, range)
+      }
     }
     const sourceWidth = siblings[sourceIndex]!.width
     tabStep = sourceWidth + (parseFloat(getComputedStyle(list).getPropertyValue('--tabs-gap')) || 0)
@@ -355,7 +373,7 @@ export function startTabPointerDrag(
       || siblings.some(({ node, width }) => Math.abs(node.getBoundingClientRect().width - width) > widthTolerancePx)) finish(false, false)
   })
   for (const { node } of siblings) {
-    structure.observe(node, { attributes: true, attributeFilter: ['data-tab-workspace', 'data-tab-panel'] })
+    structure.observe(node, { attributes: true, attributeFilter: ['data-tab-workspace', 'data-tab-panel', 'data-pinned'] })
   }
   for (let ancestor: Element | null = list; ancestor; ancestor = ancestor.parentElement) {
     structure.observe(ancestor, { childList: true })
