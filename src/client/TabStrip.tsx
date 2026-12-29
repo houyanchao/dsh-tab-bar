@@ -27,9 +27,11 @@ import compactHeader from './compactHeader.module.css'
 const conversationSelector = '[data-slot="main.conversation"] > [data-phase], [data-dsh-tab-bar-empty]'
 
 type StripTab = SessionTab & { readonly panel?: NavigationTab }
-type HintContent = string | { sessionId: string }
+type HintContent = string | Pick<SessionTab, 'id' | 'forkSource'>
+const tabShortcuts = 'Delete Control+ArrowLeft Control+ArrowRight Control+Shift+PageUp Control+Shift+PageDown'
 
 const hintIcons = {
+  fork: <><circle cx="4" cy="3" r="1.8" /><circle cx="12" cy="4" r="1.8" /><circle cx="4" cy="13" r="1.8" /><path d="M4 5v6m8-5c0 4-8 1-8 5" /></>,
   workspace: <path d="M2 5.5V4a1 1 0 0 1 1-1h3l1.5 2H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" />,
   activity: <><circle cx="8" cy="8" r="6" /><path d="M8 4.5V8l2.5 1.5" /></>,
 }
@@ -45,7 +47,10 @@ function HintRow({ icon, text }: { icon: keyof typeof hintIcons, text?: string }
   </div>
 }
 
-function ConversationIcon() {
+function ConversationIcon({ fork }: { fork: boolean }) {
+  if (fork) return <svg className={css.conversationIcon} viewBox="0 0 16 16" aria-hidden="true" data-dsh-tab-bar="fork-icon">
+    {hintIcons.fork}
+  </svg>
   return <svg className={css.conversationIcon} viewBox="0 0 16 16" aria-hidden="true" data-dsh-tab-bar="conversation-icon">
     <path d="M4 3h8a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H6.5L3 13.5v-2.8a2 2 0 0 1-1-1.7V5a2 2 0 0 1 2-2Z" />
   </svg>
@@ -347,7 +352,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
   const [previewWorkspaceId, setPreviewWorkspaceId] = useState<string | null>(null)
   const hintNode = useRef<HTMLDivElement>(null)
   const hintTimer = useRef<number | undefined>(undefined)
-  const [hint, setHint] = useState<{ content: HintContent, anchor: HTMLElement } | null>(null)
+  const [hint, setHint] = useState<{ content: HintContent, anchor: HTMLElement, keyboard?: boolean } | null>(null)
   const [menu, setMenu] = useState<{ tabId: string, anchor: DOMRect, returnFocus: HTMLElement | null } | null>(null)
   const menuAnchor = menu?.anchor
   const getMenuAnchor = useCallback(() => menuAnchor ?? null, [menuAnchor])
@@ -364,24 +369,35 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
 
   const workspacesById = new Map(workspaces.map(workspace => [workspace.id, workspace]))
   const workspaceName = (id: string) => workspacesById.get(id)?.name ?? (id || t('workspace.ungrouped'))
-  const tabTitle = (tab: StripTab) => tab.title.trim() || t('tab.untitled')
+  const tabTitle = (tab: Pick<SessionTab, 'title'>) => tab.title.trim() || t('tab.untitled')
+  const forkLabel = (tab: SessionTab) => tab.forkSource && t('tab.forkFrom', { name: tabTitle(tab.forkSource) })
   const content = hint?.content
-  const hintedTab = typeof content === 'object' ? tabs.find(tab => tab.id === content.sessionId) : undefined
+  const hintedTab = typeof content === 'object' ? tabs.find(tab => tab.id === content.id) : undefined
   const hintTitle = typeof content === 'string' ? content : hintedTab && tabTitle(hintedTab)
   const hintDetail = hintedTab && t('group.title', { name: workspaceName(hintedTab.workspaceId) })
+  const source = hintedTab?.forkSource
   const age = useActivityAge(controller, hintedTab?.id, workspaceText)
   const hintActivity = age && t('tab.lastActive', { time: age })
 
   const showHint = (anchor: HTMLElement, content: HintContent, delay: number): void => {
     window.clearTimeout(hintTimer.current)
+    if (tasksOpen || menu || menuBridge.isOpen() || hint?.anchor === anchor) return
+    setHint(null)
     hintTimer.current = window.setTimeout(() => {
-      if (anchor.isConnected && !anchor.closest('[data-reordering]')) setHint({ content, anchor })
+      if (anchor.isConnected && !anchor.closest('[data-reordering]') && !menuBridge.isOpen()) setHint({ content, anchor })
     }, delay)
   }
   const hideHint = useCallback(() => {
     window.clearTimeout(hintTimer.current)
     setHint(null)
   }, [])
+  // Let the pointer cross the gap between a fork tab and its return action.
+  const leaveHint = () => {
+    if (!source) return hideHint()
+    if (hintNode.current?.contains(document.activeElement)) return
+    window.clearTimeout(hintTimer.current)
+    hintTimer.current = window.setTimeout(hideHint, 160)
+  }
   useEffect(() => {
     const dismissOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') hideHint()
@@ -405,9 +421,11 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       onFocus(event) {
         if (event.currentTarget.matches(':focus-visible')) showHint(event.currentTarget, content, 0)
       },
-      onPointerLeave: hideHint,
+      onPointerLeave: leaveHint,
       onPointerDown: hideHint,
-      onBlur: hideHint,
+      onBlur(event) {
+        if (!hintNode.current?.contains(event.relatedTarget)) hideHint()
+      },
     }
   }
 
@@ -415,8 +433,14 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
   useLayoutEffect(() => {
     const node = hintNode.current
     if (!hint) return
-    if (!hint.anchor.isConnected) {
-      setHint(null)
+    if (!hint.anchor.isConnected || tasksOpen || menu || menuBridge.isOpen()) {
+      hideHint()
+      return
+    }
+    // Don't leave a stale action under the pointer or revive it on unarchive.
+    if (typeof content === 'object' && content.forkSource && content.forkSource.id !== source?.id) {
+      if (hint.keyboard && document.activeElement === document.body) hint.anchor.focus({ preventScroll: true })
+      hideHint()
       return
     }
     if (!node) return
@@ -427,7 +451,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     node.style.left = `${Math.round(left)}px`
     const gap = typeof hint.content === 'string' ? 8 : 4
     node.style.top = `${Math.round(anchor.bottom + gap)}px`
-  }, [hint, hintTitle, hintDetail, hintActivity, attachment, collapsedWorkspaceIds, tabs])
+  }, [hint, hintTitle, hintDetail, hintActivity, attachment, collapsedWorkspaceIds, tabs, tasksOpen, menu, menuBridge, hideHint])
 
   const releaseCloseWidth = useCallback((): void => {
     widthAtClose.current = null
@@ -745,16 +769,16 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     setClosedBehindCreation(null)
   }, [closedBehindCreation, activePanel, snapshot.foregroundCreation, snapshot.pendingSelectionId, snapshot.pendingPanelId, pendingPanel, creatingWorkspace, panelTabs, conversationPanel, controller, navigation])
 
-  const open = async (id: string): Promise<void> => {
+  const open = async (id: string, fromFork?: string): Promise<void> => {
     setError(null)
-    if (activeId === id && controller.getSnapshot().foregroundCreation == null) return
     hideHint()
+    if (activeId === id && controller.getSnapshot().foregroundCreation == null) return
     const panel = displayedPanels.find(tab => tab.id === id)?.panel
     if ((panel || activePanel) && tabButtons.current.get(id)?.matches(':focus-visible')) pendingFocus.current = id
     try {
       if (panel) await selectPanelAfterPaint(panel.id)
       else if (activePanel && sessionId === id && snapshot.pendingSelectionId === undefined) await selectPanelAfterPaint(null)
-      else await controller.openAfterPaint(id, afterPaint)
+      else await controller.openAfterPaint(id, afterPaint, fromFork)
     } catch {
       pendingFocus.current = null
       setError('error.open')
@@ -922,6 +946,11 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
         run: () => closeToRight(id, true),
       },
     ]
+    const parent = tab.forkSource
+    if (parent) actions.unshift({
+      id: 'open-source', label: t('tab.returnToSource'), separatorBefore: true,
+      run: () => open(parent.id, id),
+    })
     // The shared session menu already owns the pin command and its grants.
     if (fallback && controller.pinAccess(id, !tab.pinned).getSnapshot()) actions.unshift({
       id: 'toggle-pin', label: t(tab.pinned ? 'tabs.unpin' : 'tabs.pin'), disabled: tab.pinPending,
@@ -966,6 +995,14 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     if (event.shiftKey) return
     let target: number
     switch (event.key) {
+      case 'ArrowDown':
+        if (!visibleTabs[index]?.forkSource || tasksOpen || menu || menuBridge.isOpen()) return
+        event.preventDefault()
+        event.stopPropagation()
+        window.clearTimeout(hintTimer.current)
+        flushSync(() => setHint({ anchor: event.currentTarget, content: visibleTabs[index]!, keyboard: true }))
+        hintNode.current?.querySelector('button')?.focus({ preventScroll: true })
+        return
       case 'ArrowLeft': target = (index + visibleTabs.length - 1) % visibleTabs.length; break
       case 'ArrowRight': target = (index + 1) % visibleTabs.length; break
       case 'Home': target = 0; break
@@ -1088,7 +1125,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     const index = visibleIndices.get(tab.id) ?? -1
     if (index < 0 && motion !== 'out') return null
     const title = tabTitle(tab)
-    const details = tab.panel ? undefined : hintProps({ sessionId: tab.id }, 450)
+    const details = tab.panel ? undefined : hintProps(tab)
     const accessibleTitle = tab.panel ? title : `${title} · ${name}`
     const closeLabel = `${t('tab.close')} · ${accessibleTitle}`
     const reloading = refreshing.has(tab.id)
@@ -1097,7 +1134,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     const refreshLabel = t(reloading ? 'tab.refreshing' : 'tab.refresh')
     const state = tabState(tab)
     const group = state && taskGroup(state)
-    const label = [accessibleTitle, tab.pinned && t('tabs.pinned'), state && t(statusLabels[state])].filter(Boolean).join(' · ')
+    const label = [accessibleTitle, forkLabel(tab), tab.pinned && t('tabs.pinned'), state && t(statusLabels[state])].filter(Boolean).join(' · ')
     return (
       <div className={css.item} role="presentation" key={tab.id} style={groupStyle}
         ref={node => { if (node) node.inert = motion === 'out' }}
@@ -1124,7 +1161,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
           tabIndex={tab.id === focusable ? 0 : -1} title={tab.panel ? title : undefined} aria-label={label}
           aria-description={tab.id === hintedTab?.id ? hintActivity : undefined}
           aria-posinset={creatingWorkspace == null && index >= 0 ? index + 1 : undefined} aria-setsize={creatingWorkspace == null ? visibleTabs.length : undefined}
-          aria-keyshortcuts="Delete Control+ArrowLeft Control+ArrowRight Control+Shift+PageUp Control+Shift+PageDown"
+          aria-keyshortcuts={tab.forkSource ? tabShortcuts + ' ArrowDown' : tabShortcuts}
           {...details}
           onPointerDown={event => { hideHint(); startDrag(event, tab) }}
           onFocus={event => { setFocusedId(tab.id); details?.onFocus?.(event) }}
@@ -1137,7 +1174,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
               <StateDot state={taskDotStates[group]} />
             </span>
           ) : (
-            <ConversationIcon />
+            <ConversationIcon fork={!!tab.forkSource} />
           )}
           <span className={css.tabCaption}>
             {group && (tab.pinned || group === 'done' || group === 'failed') &&
@@ -1233,7 +1270,7 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
       <div ref={rightActions} className={css.rightActions}>
         {showTasks && <TaskCenter
           tabs={tabs} restoring={!!restoringTabIds?.size} activeId={selectedTabId}
-          subscribeTaskRequests={controller.subscribeTaskRequests}
+          controller={controller} hint={hintProps(t('tasks.title'))} hideHint={hideHint}
           workspaceName={workspaceName} t={t} open={tasksOpen} setOpen={setTasksOpen}
           onShow={() => { hideHint(); setPreviewWorkspaceId(null); setMenu(null) }}
           onSelect={id => {
@@ -1281,10 +1318,34 @@ Omit<TabStripProps, 'usePanelInfo' | 'useContextMenu'> & {
     />
   )}
   {hintTitle && createPortal(
-    <div ref={hintNode} className={hintedTab ? `${css.hint} ${css.tabHint}` : css.hint} aria-hidden="true" data-dsh-tab-bar="tooltip">
+    <div ref={hintNode} className={hintedTab ? `${css.hint} ${css.tabHint}` : css.hint}
+      aria-hidden={source ? undefined : true} data-dsh-tab-bar="tooltip" data-fork-source={source?.id}
+      onPointerEnter={() => window.clearTimeout(hintTimer.current)} onPointerLeave={leaveHint}>
       <div>{hintTitle}</div>
       <HintRow icon="workspace" text={hintDetail} />
+      {hintedTab && <HintRow icon="fork" text={forkLabel(hintedTab)} />}
       <HintRow icon="activity" text={hintActivity} />
+      {source && hintedTab && <button type="button" className={css.returnToSource} data-dsh-tab-bar="return-to-source"
+        onMouseDown={event => event.preventDefault()} onBlur={hideHint}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' && event.key !== 'ArrowUp' && event.key !== 'Tab') return
+          // Continue forward tab navigation from the anchor, not the end of the portal.
+          if (event.key !== 'Tab' || event.shiftKey) event.preventDefault()
+          event.stopPropagation()
+          hint?.anchor.focus({ preventScroll: true })
+          hideHint()
+        }}
+        onClick={event => {
+          if (event.detail === 0) {
+            if (activeId === source.id) tabButtons.current.get(source.id)?.focus({ preventScroll: true })
+            else pendingFocus.current = source.id
+          }
+          void open(source.id, hintedTab.id)
+        }}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5.5 2.5 2 6l3.5 3.5M2 6h8a4 4 0 0 1 0 8H8" /></svg>
+        {t('tab.returnToSource')}
+      </button>}
     </div>,
     document.body,
   )}

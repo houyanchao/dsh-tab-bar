@@ -1590,6 +1590,233 @@ test('the host read state replaces the local record while it is followed', async
   c.dispose()
 })
 
+test('task read actions track shared readiness, permissions and source replacement', async t => {
+  const h = host(true)
+  const permission = store(false)
+  h.ctx.get = name => name === 'remoteAccess' ? {
+    source(...args) {
+      assert.deepEqual(args, ['session', 'a', 'sessionStatus/mark'])
+      return permission
+    },
+  } : undefined
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  const readings = new Map([['a', { completionUnread: true }]])
+  const old = store(readings)
+  const stopOld = c.followStatus(old)
+  const tab = () => c.getSnapshot().tabs[0]
+  assert.equal(tab().canMarkRead, undefined)
+  const ready = store(false)
+  const status = Object.assign(store(readings), { readingReady: ready, mark: () => assert.fail('unauthorized write') })
+  c.followStatus(status)
+  stopOld()
+  assert.equal(old.listenerCount(), 0)
+  assert.equal(tab().canMarkRead, undefined)
+  ready.set(true)
+  await flush()
+  assert.equal(tab().canMarkRead, undefined)
+  permission.set(true)
+  await flush()
+  assert.equal(tab().canMarkRead, true)
+  permission.set(false)
+  await c.markRead('a', 'done')
+  assert.equal(tab().canMarkRead, undefined)
+  permission.set(true)
+  ready.set(false)
+  await c.markRead('a', 'done')
+  assert.equal(tab().unread, 'done')
+  ready.set(true)
+  await flush()
+  assert.equal(tab().canMarkRead, true)
+  status.set(new Map())
+  await flush()
+  assert.equal(permission.listenerCount(), 0)
+  status.set(readings)
+  await flush()
+  c.dispose()
+  await c.markRead('a', 'done')
+  for (const feed of [status, permission, ready]) assert.equal(feed.listenerCount(), 0)
+})
+
+test('task reads recheck group and activity, deduplicate writes and wait for the host projection', async t => {
+  const h = host(true)
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  c.open('b')
+  const row = patch => new Map([['a', { completionUnread: true, ...patch }]])
+  const calls = []
+  const first = Promise.withResolvers()
+  const status = Object.assign(store(row()), {
+    readingReady: store(true),
+    async mark(id, unread) {
+      assert.equal(this, status)
+      calls.push([id, unread])
+      if (calls.length === 1) await first.promise
+    },
+  })
+  c.followStatus(status)
+  for (const patch of [{ running: true }, { pendingInteraction: { kind: 'approval' } },
+    { pendingInteraction: { kind: 'plan-review' } }, { pendingInteraction: { kind: 'question' } },
+    { completionUnread: false }, { completionFailed: true }]) {
+    status.set(row(patch))
+    await c.markRead('a', 'done')
+  }
+  h.row('child', { id: 'child', parentId: 'a', origin: 'subagent', running: true })
+  await c.markRead('a', 'failed')
+  assert.deepEqual(calls, [])
+  h.row('child', { running: false })
+  const pending = Promise.all([c.markRead('a', 'failed'), c.markRead('a', 'failed')])
+  assert.deepEqual(calls, [['a', false]])
+  first.reject(new Error('offline'))
+  await assert.rejects(pending, /offline/)
+  const tab = () => c.getSnapshot().tabs[0]
+  assert.equal(tab().unread, 'failed')
+  await c.markRead('a', 'failed')
+  assert.equal(tab().unread, 'failed')
+  status.set(new Map())
+  await flush()
+  assert.equal(tab().unread, undefined)
+  assert.equal(c.getSnapshot().activeId, 'b')
+  status.set(row())
+  const paint = Promise.withResolvers()
+  const closing = c.closeAfterPaint('a', () => paint.promise)
+  await c.markRead('a', 'done')
+  paint.resolve()
+  await closing
+  assert.deepEqual(calls, [['a', false], ['a', false]])
+})
+
+test('a delayed successful turn/end cannot resurrect a panel result marked read after idle', async t => {
+  const h = host(true)
+  const { targets } = addRefreshTargets(h)
+  const events = store({ change: { kind: 'replace', entries: [] } })
+  targets.get('a').eventSource = events
+  const c = mount(h)
+  t.after(() => c.dispose())
+  const state = running => new Map([['a', { running, completionUnread: false }]])
+  const status = store(state(true))
+  c.followStatus(status)
+  c.open('a')
+  h.ctx.layout.selectPanel('plugins')
+  await flush()
+  const tab = () => c.getSnapshot().tabs[0]
+  const finish = kind => events.set({ change: { kind: 'append', entries: [
+    { event: { type: 'turn/end', data: { reason: { kind } } } },
+  ] } })
+  for (const result of ['completed', 'error']) {
+    status.set(state(true))
+    await flush()
+    status.set(state(false))
+    await flush()
+    assert.equal(tab().unread, 'done')
+    await c.markRead('a', 'done')
+    assert.equal(tab().unread, undefined)
+    finish(result)
+    await flush()
+    assert.equal(tab().unread, result === 'error' ? 'failed' : undefined)
+  }
+  await c.markRead('a', 'failed')
+  // A new turn that finishes before the next render still needs a reminder.
+  events.set({ change: { kind: 'append', entries: [{ event: { type: 'turn/start' } }] } })
+  finish('completed')
+  await flush()
+  assert.equal(tab().unread, 'done')
+})
+
+test('a panel error arriving before idle wins over a shared ordinary unread and survives bulk read', async t => {
+  const h = host(true)
+  const { targets } = addRefreshTargets(h)
+  const events = store({ change: { kind: 'replace', entries: [] } })
+  targets.get('a').eventSource = events
+  const calls = []
+  const status = Object.assign(store(new Map()), {
+    readingReady: store(true),
+    async mark(...args) { calls.push(args) },
+  })
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.followStatus(status)
+  c.open('a')
+  h.ctx.layout.selectPanel('plugins')
+  await flush()
+  // A short run can publish running and its end event in the same microtask.
+  status.set(new Map([['a', { running: true, completionUnread: false }]]))
+  events.set({ change: { kind: 'append', entries: [
+    { event: { type: 'turn/end', data: { reason: { kind: 'error' } } } },
+  ] } })
+  await flush()
+  status.set(new Map([['a', { running: false, completionUnread: true, completionFailed: false }]]))
+  await c.markRead('a', 'done')
+  assert.deepEqual(calls, [])
+  assert.equal(c.getSnapshot().tabs[0].unread, 'failed')
+  await c.markRead('a', 'failed')
+  assert.deepEqual(calls, [['a', false]])
+  status.set(new Map())
+  await flush()
+  assert.equal(c.getSnapshot().tabs[0].unread, undefined)
+})
+
+test('task reads dismiss panel reminders in place and keep a newer turn through late acknowledgements', async t => {
+  const h = host(true)
+  const { targets } = addRefreshTargets(h)
+  const events = store({ change: { kind: 'replace', entries: [] } })
+  targets.get('a').eventSource = events
+  const c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  h.ctx.layout.selectPanel('plugins')
+  const write = Promise.withResolvers()
+  const calls = []
+  const status = Object.assign(store(new Map()), {
+    mark(...args) { calls.push(args); return write.promise },
+    readingReady: store(true),
+  })
+  c.followStatus(status)
+  const finish = () => events.set({ change: { kind: 'append', entries: [
+    { event: { type: 'turn/end', data: { reason: { kind: 'error' } } } },
+  ] } })
+  finish()
+  status.set(new Map([['a', { completionUnread: true, completionFailed: true }]]))
+  const pending = c.markRead('a', 'failed')
+  status.set(new Map())
+  finish()
+  write.resolve()
+  await pending
+  const tab = () => c.getSnapshot().tabs[0]
+  assert.equal(tab().unread, 'failed')
+  await c.markRead('a', 'failed')
+  assert.equal(tab().unread, undefined)
+  assert.deepEqual(calls, [['a', false]])
+  assert.equal(h.panel.getSnapshot().activePanelId, 'plugins')
+  assert.equal(JSON.parse(h.data.get('dsh-tab-bar.window.v1')).panelUnread, undefined)
+})
+
+test('legacy read marks survive reload until a newer completion arrives', async t => {
+  const h = host(false)
+  let c = mount(h)
+  t.after(() => c.dispose())
+  c.open('a')
+  c.open('b')
+  h.row('a', { completed: true, updatedAt: 1 })
+  await flush()
+  const tab = () => c.getSnapshot().tabs[0]
+  assert.equal(tab().canMarkRead, true)
+  await c.markRead('a', 'done')
+  h.row('b', { updatedAt: 1 })
+  await flush()
+  assert.equal(tab().unread, undefined)
+  assert.equal(c.getSnapshot().activeId, 'b')
+  assert.equal(JSON.parse(h.data.get('dsh-tab-bar.window.v1')).unread, undefined)
+  c.dispose()
+  c = mount(h)
+  assert.equal(tab().unread, undefined)
+  h.row('a', { updatedAt: 2 })
+  await flush()
+  assert.equal(tab().unread, 'done')
+})
+
 for (const modern of [false, true]) {
   test((modern ? 'shared' : 'legacy') + ' task notices report new requests once, including same-kind replacements', async t => {
     const h = host(modern)
@@ -3425,6 +3652,7 @@ test('a fork opens beside its background source while workspace membership catch
   c = mount(h)
   assert.deepEqual(ids(c), expected)
   assert.equal(c.getSnapshot().tabs[1].workspaceId, 'site')
+  assert.equal(c.getSnapshot().tabs[1].forkSource.id, 'api')
 
   const state = h.wsList.getSnapshot()
   h.wsList.set({ ...state, items: state.items.map(w => w.workspaceId === 'site'
@@ -3435,7 +3663,7 @@ test('a fork opens beside its background source while workspace membership catch
   c.dispose()
 })
 
-test('a fork whose source tab closed before it finished still opens without restoring the source', () => {
+test('a fork can return to its closed source, but only on request and without duplicate tabs', async () => {
   const h = host(true, ['a', 'b', 'fork'])
   const c = mount(h)
   c.open('a')
@@ -3444,7 +3672,193 @@ test('a fork whose source tab closed before it finished still opens without rest
   c.open('fork', 'a')
   assert.deepEqual(ids(c), ['b', 'fork'])
   assert.equal(c.getSnapshot().activeId, 'fork')
+  assert.deepEqual(c.getSnapshot().tabs[1].forkSource, { id: 'a', title: 'A' })
+  await c.openAfterPaint('a', flush, 'fork')
+  assert.deepEqual(ids(c), ['b', 'fork', 'a'])
+  assert.equal(c.getSnapshot().activeId, 'a')
+  assert.deepEqual(closedIds(c), [])
+  c.open('fork')
+  await c.openAfterPaint('a', flush, 'fork')
+  assert.deepEqual(ids(c), ['b', 'fork', 'a'])
   c.dispose()
+})
+
+test('only ordinary forks show a live parent, and stale return actions cannot reopen it', async t => {
+  const h = host(true, ['a', 'fork', 'side', 'subagent', 'rewind', 'self'])
+  h.row('fork', { parentId: 'a' })
+  h.row('self', { parentId: 'self' })
+  for (const origin of ['side', 'subagent', 'rewind']) h.row(origin, { parentId: 'a', origin })
+  const c = mount(h)
+  t.after(() => c.dispose())
+  for (const id of ['side', 'subagent', 'rewind', 'self', 'fork']) c.open(id)
+  const sources = () => c.getSnapshot().tabs.filter(tab => tab.forkSource).map(tab => [tab.id, tab.forkSource])
+  assert.deepEqual(sources(), [['fork', { id: 'a', title: 'A' }]])
+  h.row('a', { title: 'New title' })
+  await flush()
+  assert.equal(sources()[0][1].title, 'New title')
+  const work = h.wsList.getSnapshot()
+  await assert.rejects(c.openAfterPaint('a', async () => {
+    h.wsList.set({ ...work, archivedSessionIds: ['a'] })
+  }, 'fork'))
+  assert.equal(c.getSnapshot().activeId, 'fork')
+  assert.deepEqual(sources(), [])
+  assert.ok(!ids(c).includes('a'))
+  h.wsList.set(work)
+  await flush()
+  assert.equal(sources().length, 1)
+  const { a, ...remaining } = h.list.getSnapshot().byId
+  h.list.set({ ...h.list.getSnapshot(), byId: remaining })
+  await assert.rejects(c.openAfterPaint('a', flush, 'fork'))
+  assert.deepEqual(sources(), [])
+  assert.equal(c.getSnapshot().activeId, 'fork')
+})
+
+test('native message forks open next to their source once and respect pins and later manual order', async t => {
+  const h = host(true, ['a', 'b', 'c', 'd'])
+  const ws = h.ctx.uiWorkspace
+  addHostPins(h, ['a', 'b'])
+  const result = Promise.resolve('fork')
+  let calls = 0
+  const callback = () => calls++
+  const options = { atSeq: 15 }
+  const original = function (source, onCreated, opts) {
+    assert.equal(this, ws)
+    assert.equal(source, 'a')
+    assert.equal(opts, options)
+    assert.equal(onCreated, callback)
+    h.row('fork', { id: 'fork', retainedBy: {} })
+    onCreated('fork')
+    return result
+  }
+  ws.forkSession = original
+  const c = mount(h)
+  t.after(() => c.dispose())
+  for (const id of ['a', 'b', 'c', 'd']) c.open(id)
+  const returned = ws.forkSession('a', callback, options)
+  assert.equal(returned, result)
+  await returned
+  await flush()
+  assert.equal(calls, 1)
+  assert.equal(c.getSnapshot().activeId, 'd')
+  assert.deepEqual(ids(c), ['a', 'b', 'c', 'd'])
+  h.open('fork')
+  await flush()
+  assert.deepEqual(ids(c), ['a', 'b', 'fork', 'c', 'd'])
+  assert.equal(c.getSnapshot().tabs[2].workspaceId, 'project')
+  assert.equal(c.getSnapshot().tabs[2].forkSource.id, 'a')
+  c.move('fork', 4)
+  h.open('a')
+  await flush()
+  h.open('fork')
+  await flush()
+  assert.deepEqual(ids(c), ['a', 'b', 'c', 'd', 'fork'])
+  c.dispose()
+  assert.equal(ws.forkSession, original)
+})
+
+test('opening a sidebar fork from workspace history paints the final position even after an interrupted selection', async t => {
+  const h = host(true, ['a', 'b', 'c', 'child'])
+  h.ctx.uiWorkspace.forkSession = async () => 'child'
+  const c = mount(h)
+  t.after(() => c.dispose())
+  for (const id of ['a', 'b', 'c']) c.open(id)
+  await h.ctx.uiWorkspace.forkSession('a')
+  await flush()
+  const expected = ['a', 'child', 'b', 'c']
+  await c.openAfterPaint('child', async () => {
+    assert.deepEqual(ids(c), expected)
+    h.open('b')
+  })
+  assert.deepEqual(ids(c), ['a', 'b', 'c'])
+  await c.openAfterPaint('child', async () => {
+    assert.deepEqual(ids(c), expected)
+  })
+  assert.deepEqual(ids(c), expected)
+  assert.equal(c.getSnapshot().activeId, 'child')
+})
+
+test('a pending fork preview stays behind all pins while its workspace feed catches up', async t => {
+  const h = host(true, ['a', 'b', 'c'])
+  addHostPins(h, ['a', 'b'])
+  h.ctx.uiWorkspace.forkSession = async () => 'child'
+  const c = mount(h)
+  t.after(() => c.dispose())
+  for (const id of ['a', 'b', 'c']) c.open(id)
+  h.row('child', { id: 'child', retainedBy: {} })
+  await h.ctx.uiWorkspace.forkSession('a')
+  await flush()
+  const check = () => {
+    assert.deepEqual(ids(c), ['a', 'b', 'child', 'c'])
+    assert.equal(c.getSnapshot().tabs[2].workspaceId, 'project')
+  }
+  await c.openAfterPaint('child', async () => check())
+  check()
+})
+
+test('a successful sidebar fork keeps its source over reload even if neither tab is open', async t => {
+  const h = host(true, ['a', 'b', 'child'])
+  h.ctx.uiWorkspace.forkSession = async () => 'child'
+  let c = mount(h)
+  c.open('b')
+  await h.ctx.uiWorkspace.forkSession('a')
+  await flush()
+  assert.deepEqual(ids(c), ['b'])
+  c.dispose()
+  c = mount(h)
+  t.after(() => c.dispose())
+  c.open('child')
+  assert.deepEqual(c.getSnapshot().tabs[1].forkSource, { id: 'a', title: 'A' })
+  assert.deepEqual(ids(c), ['b', 'child'])
+})
+
+test('a read-only fork method keeps working and invalid saved links never produce a return action', async t => {
+  const h = host(true, ['a', 'b', 'child'])
+  const original = async () => 'child'
+  Object.defineProperty(h.ctx.uiWorkspace, 'forkSession', { value: original })
+  h.data.set('dsh-tab-bar.window.v1', JSON.stringify({
+    ids: ['a', 'b', 'child'], forkSources: [null, ['a', 'a'], ['b', 10], ['child', 'missing']],
+  }))
+  const c = mount(h)
+  t.after(() => c.dispose())
+  assert.equal(h.ctx.uiWorkspace.forkSession, original)
+  assert.ok(c.getSnapshot().tabs.every(tab => !tab.forkSource))
+  c.open(await h.ctx.uiWorkspace.forkSession('a'), 'a')
+  assert.equal(c.getSnapshot().tabs[1].forkSource.id, 'a')
+})
+
+test('an early child selection gains the link on success, never on a failed fork or after disposal', async () => {
+  const h = host(true, ['a', 'b', 'child'])
+  const ws = h.ctx.uiWorkspace
+  let finish
+  Object.setPrototypeOf(ws, {
+    forkSession(id, created) {
+      created('child')
+      return new Promise(resolve => { finish = resolve })
+    },
+  })
+  let c = mount(h)
+  c.open('a')
+  c.open('b')
+  const selected = ws.forkSession('a', h.open)
+  await flush()
+  assert.equal(c.getSnapshot().tabs[2].forkSource, undefined)
+  finish('child')
+  await selected
+  await flush()
+  assert.equal(c.getSnapshot().tabs[2].forkSource.id, 'a')
+  assert.deepEqual(ids(c), ['a', 'b', 'child'])
+  const later = ws.forkSession('b', () => {})
+  c.dispose()
+  assert.equal(Object.hasOwn(ws, 'forkSession'), false)
+  finish('child')
+  await later
+  ws.forkSession = async () => { throw new Error('fork failed') }
+  c = mount(h)
+  await assert.rejects(ws.forkSession('b'), /fork failed/)
+  assert.equal(c.getSnapshot().tabs[2].forkSource.id, 'a')
+  const replacement = ws.forkSession = async () => 'other'
+  c.dispose()
+  assert.equal(ws.forkSession, replacement)
 })
 
 test('workspace names follow the host title and fall back to the path name', async () => {

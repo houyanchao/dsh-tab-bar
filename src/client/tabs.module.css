@@ -739,6 +739,40 @@
 
 .hintMeta > svg { margin-block-start: 2px; }
 
+.tabHint[data-fork-source] {
+  pointer-events: auto;
+  min-width: min(188px, calc(100vw - 24px));
+}
+
+.tabHint[data-fork-source] :is(.hintMeta span, div:first-child) {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.returnToSource {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 5px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  color: inherit;
+  background: var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 6%, transparent));
+  cursor: pointer;
+}
+
+.returnToSource:is(:hover, :focus-visible) {
+  background: var(--dsw-alias-interactive-bg-hover-accent, color-mix(in srgb, currentColor 12%, transparent));
+}
+
 @keyframes hint-in {
   from { opacity: 0; }
 }
@@ -754,7 +788,7 @@
      Center all desktop controls on that band, including while the pointer is away. */
   .groupControls, .strip .tab { padding-block-end: 4px; }
   .strip :is(.close, .refresh) { top: calc(50% - 2px); }
-  .strip :is(.add, .about, .update) { margin-block-end: 6px; }
+  .strip :is(.add, .about, .update, [data-dsh-tab-bar="tasks"]) { margin-block-end: 6px; }
   .item:not([data-active]) + .item:not([data-active])::before { top: calc(50% - 9px); }
 
   .item:not([data-active])::after {

@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { NavigationTabs } from './navigationTabs.tsx'
+import { observeForks, type ForkSession } from './observeForks.ts'
 import { closeBatch, type ClosedEntry } from './tabHistory.ts'
 import { tabState, type TaskState } from './taskGroups.ts'
 import { workspaceOrderWithPending, workspaceSlots } from './workspaceColor.ts'
@@ -24,10 +25,13 @@ export interface SessionTab {
   readonly subagentRunning?: boolean
   readonly pendingInteraction?: 'approval' | 'plan-review' | 'question'
   readonly workspaceId: string
+  readonly forkSource?: Pick<SessionTab, 'id' | 'title'>
   readonly pinned?: true
   readonly pinPending?: true
   /** An unread completion or a session the user marked unread. */
   readonly unread?: 'done' | 'failed'
+  /** This unread item currently allows marking read without switching tabs. */
+  readonly canMarkRead?: true
 }
 
 export type ClosedTab = Pick<SessionTab, 'id' | 'title' | 'workspaceId' | 'pinned'>
@@ -45,13 +49,16 @@ interface PendingInteraction {
   getSnapshot?(): { readonly state?: string }
 }
 
-/** The subset of the 0.2 `uiSession.sessionStatus` table read here. */
+/** Earlier session status tables expose reminders without a write API. */
 export type SessionStatusSource = Observable<ReadonlyMap<string, {
   readonly running?: boolean
   readonly pendingInteraction?: PendingInteraction
   readonly completionUnread: boolean
   readonly completionFailed?: boolean
-}>>
+}>> & {
+  readonly readingReady?: Observable<boolean>
+  mark?(id: string, unread: boolean): Promise<void>
+}
 
 type PendingInteractionSource = Observable<ReadonlyMap<string, PendingInteraction>>
 type TaskRequestListener = (arrivals: readonly string[], superseded: readonly string[]) => void
@@ -106,11 +113,12 @@ export interface TabController {
   selectPanel(id: string | null): void
   /** A fork opens after its source, respecting the workspace's pinned section. */
   open(id: string, forkedFrom?: string): void
-  openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>
+  openAfterPaint(id: string, afterPaint: () => Promise<void>, fromFork?: string): Promise<void>
   restoreClosedAfterPaint(target: string | symbol, afterPaint: () => Promise<void>): Promise<void>
   /** Permission for the requested sidebar action, including host capability. */
   pinAccess(id: string, pinned: boolean): Observable<boolean>
   setPinned(id: string, pinned: boolean): Promise<void>
+  markRead(id: string, expected: 'done' | 'failed'): Promise<void>
   canRefresh(id: string): boolean
   refresh(id: string): Promise<void>
   close(id: string): void
@@ -247,6 +255,7 @@ interface Host {
   }
   uiWorkspace: {
     openSession(id: string): void
+    forkSession?: ForkSession
     pinSession?(id: string): Promise<void>
     unpinSession?(id: string): Promise<void>
   }
@@ -267,8 +276,21 @@ interface SavedWindow {
   recent: string[]
   collapsedWorkspaceIds: string[]
   pendingOwners: Map<string, string>
+  forkSources: Map<string, string>
   unread: Set<string>
+  dismissedCompletions: Map<string, number>
   panelUnread: Map<string, NonNullable<SessionTab['unread']>>
+}
+
+function savedPairs<T>(entries: unknown, valid: (id: string, value: unknown) => value is T): Map<string, T> {
+  const result = new Map<string, T>()
+  if (!Array.isArray(entries)) return result
+  for (const entry of entries) {
+    if (!Array.isArray(entry)) continue
+    const [id, value] = entry
+    if (typeof id === 'string' && id && valid(id, value)) result.set(id, value)
+  }
+  return result
 }
 
 function readWindow(): SavedWindow {
@@ -286,28 +308,26 @@ function readWindow(): SavedWindow {
         ? [...new Set(value.recent.filter((id): id is string => ids.includes(id)))] : []
       const collapsedWorkspaceIds = 'collapsedWorkspaceIds' in value && Array.isArray(value.collapsedWorkspaceIds)
         ? [...new Set(value.collapsedWorkspaceIds.filter((id): id is string => typeof id === 'string' && id !== ''))] : []
-      const pendingOwners = new Map<string, string>()
-      if ('pendingOwners' in value && Array.isArray(value.pendingOwners)) {
-        for (const entry of value.pendingOwners) {
-          if (Array.isArray(entry) && ids.includes(entry[0]) && typeof entry[1] === 'string' && entry[1]) {
-            pendingOwners.set(entry[0], entry[1])
-          }
-        }
-      }
+      const pendingOwners = savedPairs('pendingOwners' in value && value.pendingOwners,
+        (id, owner): owner is string => ids.includes(id) && typeof owner === 'string' && !!owner)
+      const forkSources = savedPairs('forkSources' in value && value.forkSources,
+        (id, source): source is string => typeof source === 'string' && !!source && id !== source)
       const unread = new Set('unread' in value && Array.isArray(value.unread)
         ? value.unread.filter((id): id is string => ids.includes(id)) : [])
-      const panelUnread: SavedWindow['panelUnread'] = new Map()
-      if ('panelUnread' in value && Array.isArray(value.panelUnread)) {
-        for (const entry of value.panelUnread) {
-          if (Array.isArray(entry) && ids.includes(entry[0]) && (entry[1] === 'done' || entry[1] === 'failed')) {
-            panelUnread.set(entry[0], entry[1])
-          }
-        }
+      const dismissedCompletions = savedPairs('dismissedCompletions' in value && value.dismissedCompletions,
+        (id, time): time is number => ids.includes(id) && typeof time === 'number' && Number.isFinite(time))
+      const panelUnread = savedPairs('panelUnread' in value && value.panelUnread,
+        (id, state): state is 'done' | 'failed' => ids.includes(id) && (state === 'done' || state === 'failed'))
+      return {
+        ids, empty: 'empty' in value && value.empty === true, restoreSelection, closedSessionId, recent,
+        collapsedWorkspaceIds, pendingOwners, forkSources, unread, dismissedCompletions, panelUnread,
       }
-      return { ids, empty: 'empty' in value && value.empty === true, restoreSelection, closedSessionId, recent, collapsedWorkspaceIds, pendingOwners, unread, panelUnread }
     }
   } catch { /* Local storage may be unavailable. */ }
-  return { ids: [], empty: false, restoreSelection: false, recent: [], collapsedWorkspaceIds: [], pendingOwners: new Map(), unread: new Set(), panelUnread: new Map() }
+  return {
+    ids: [], empty: false, restoreSelection: false, recent: [], collapsedWorkspaceIds: [],
+    pendingOwners: new Map(), forkSources: new Map(), unread: new Set(), dismissedCompletions: new Map(), panelUnread: new Map(),
+  }
 }
 
 function sessionTitle(row: SessionRow | undefined): string {
@@ -364,15 +384,25 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   const conversationService = () => ctx.get ? ctx.get('conversation') as Host['conversation'] : host.conversation
   const saved = readWindow()
   let { ids, empty, restoreSelection, recent, collapsedWorkspaceIds } = saved
-  const { pendingOwners, panelUnread } = saved
+  const { pendingOwners, panelUnread, forkSources } = saved
+  const newForks = new Set<string>()
   const pendingPins = new Set<string>()
   let history: readonly ClosedEntry[] = []
   let recentlyClosed: readonly ClosedTab[] = []
   let lastClosedBatch: TabSnapshot['lastClosedBatch'] = null
-  let coveredWatch: { id: string, source: SessionEventSource, stop(): void } | undefined
+  let coveredWatch: {
+    id: string, source: SessionEventSource, stop(): void
+    /** An idle result awaiting turn/end, or an end event awaiting the next sync. */
+    completion?: 'done' | 'failed' | 'end'
+  } | undefined
   // Hosts without a shared read state: tabs whose run ended while another tab was selected.
   const finishedUnseen = saved.unread
+  // 0.1 keeps a live completion bit set until navigation. Dismiss only that turn.
+  const dismissedCompletions = saved.dismissedCompletions
   let statusSource: SessionStatusSource | undefined
+  let stopStatus: (() => void) | undefined
+  const readAccess = new Map<string, { source: Observable<boolean>, stop(): void }>()
+  const pendingReads = new Map<string, Promise<void>>()
   let pendingSource: PendingInteractionSource | undefined
   let requestSource: SessionStatusSource | PendingInteractionSource | undefined
   const requestListeners = new Set<TaskRequestListener>()
@@ -429,6 +459,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     closed: Map<string, ClosedEntry>, backgroundClosed: Map<string, ClosedEntry>,
     bulkClosed?: Set<string>,
     target?: string | null, openPage: boolean, revision: number,
+    fromFork?: string,
     restore?: readonly ClosedEntry[],
     remainingPanel?: string,
     unsubscribe?: () => void,
@@ -449,6 +480,29 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   function compareWorkspaceOrder(a: SessionTab, b: SessionTab) {
     return (groupOrder.get(a.workspaceId) ?? choices.length) - (groupOrder.get(b.workspaceId) ?? choices.length)
       || Number(!!b.pinned) - Number(!!a.pinned)
+  }
+
+  function forkSource(id: string, list: SessionList, archived: ReadonlySet<string>) {
+    const row = list.byId[id]
+    // Subagents, side chats and rewinds also have parents, but are not forks.
+    if (!row || row.origin || archived.has(id)) return
+    const source = row.parentId || forkSources.get(id)
+    if (!source || source === id || archived.has(source)) return
+    const parent = list.byId[source]
+    if (parent?.id === source) return { id: source, title: sessionTitle(parent) }
+  }
+
+  function placeFork(id: string, source: string, list: SessionList): void {
+    newForks.delete(id)
+    const others = ids.filter(other => other !== id)
+    const index = others.indexOf(source)
+    others.splice(index < 0 ? others.length : index + 1, 0, id)
+    ids = others
+    if (index < 0) return
+    // Only a new fork can temporarily borrow its source's workspace until
+    // membership arrives. Historical parent links alone imply no membership.
+    const workspace = ownerOf(source, list)
+    if (workspace && !owners.has(id)) pendingOwners.set(id, workspace)
   }
 
   function closedWorkspace({ tab, pendingOwner }: ClosedEntry, list: SessionList): string {
@@ -479,6 +533,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       // Empty-page restores already arrive in the batch's original visual order.
       tabs.push({
         id, workspaceId, title: sessionTitle(row), running: !!row.running, ...(pinned && { pinned: true }),
+        forkSource: forkSource(id, list, archived),
       })
       restored.push(entry)
     }
@@ -502,11 +557,19 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         const list = sessions.list.getSnapshot()
         const row = list.byId[target]
         if (row) {
-          const workspaceId = ownerOf(target, list)
+          const work = workspaces.list.getSnapshot()
+          const source = forkSource(target, list, new Set(work.archivedSessionIds))
+          // Preview the one-time fork placement without consuming it if navigation is interrupted.
+          const index = source && newForks.has(target) ? tabs.findIndex(tab => tab.id === source.id) : -1
+          const workspaceId = ownerOf(target, list) || tabs[index]?.workspaceId || ''
           pending.push(workspaceId)
-          const pinned = workspaces.list.getSnapshot().pinnedSessionIds?.includes(target)
-          tabs = [...tabs, { id: target, title: sessionTitle(row), workspaceId, running: !!row.running,
-            ...(pinned && { pinned: true as const }) }].sort(compareWorkspaceOrder)
+          const pinned = work.pinnedSessionIds?.includes(target)
+          const preview = [...tabs]
+          preview.splice(index < 0 ? preview.length : index + 1, 0, {
+            id: target, title: sessionTitle(row), workspaceId, running: !!row.running,
+            forkSource: source, ...(pinned && { pinned: true }),
+          })
+          tabs = preview.sort(compareWorkspaceOrder)
         }
       }
       next = {
@@ -644,7 +707,8 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       if (tab) state = tabState(tab)
       else {
         const facts = activity(row.id)
-        const unread = facts.hostStatus?.completionUnread ?? (!statusSource && row.completed)
+        const unread = facts.hostStatus?.completionUnread ?? (!statusSource && row.completed
+          && dismissedCompletions.get(row.id) !== row.updatedAt)
         state = tabState({ ...facts, unread: unread ? (facts.hostStatus?.completionFailed ? 'failed' : 'done') : undefined })
       }
       return { id: row.id, title: sessionTitle(row), ...(state && { state }) }
@@ -672,12 +736,26 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     coveredWatch = undefined
     if (id === null || !source) return
     const stop = source.subscribe(() => {
+      const watch = coveredWatch
       const { change } = source.getSnapshot()
-      if (change.kind !== 'append' || activePanel() == null) return
+      if (watch?.source !== source || change.kind !== 'append' || activePanel() == null) return
       for (const { event } of change.entries) {
-        if (event.type === 'turn/start') panelUnread.delete(id)
-        else if (event.type === 'turn/end') panelUnread.set(id, event.data.reason.kind === 'error' ? 'failed' : 'done')
-        else continue
+        if (event.type === 'turn/start') {
+          watch.completion = undefined
+          panelUnread.delete(id)
+        } else if (event.type === 'turn/end') {
+          const result = event.data.reason.kind === 'error' ? 'failed' : 'done'
+          // Idle already exposed this result. Preserve a read made in between,
+          // unless the event reveals an error the user has not seen yet.
+          if (watch.completion === result || watch.completion === 'failed') {
+            watch.completion = undefined
+            continue
+          }
+          watch.completion = 'end'
+          panelUnread.set(id, result)
+        } else continue
+        // A late receipt for an earlier turn must never clear this reminder.
+        pendingReads.delete(id)
         schedule()
       }
     })
@@ -772,7 +850,15 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     }
 
     const archived = new Set(work.archivedSessionIds)
-    if (list.phase === 'ready') ids = ids.filter(id => list.byId[id] && !archived.has(id))
+    if (list.phase === 'ready') {
+      ids = ids.filter(id => list.byId[id] && !archived.has(id))
+      for (const [id, source] of forkSources) {
+        if (!list.byId[id] || list.byId[id].origin || !list.byId[source]) {
+          forkSources.delete(id)
+          newForks.delete(id)
+        }
+      }
+    }
     const openIds = new Set(ids)
     recent = recent.filter(id => openIds.has(id))
     for (const [id, owner] of pendingOwners) {
@@ -825,6 +911,12 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     }
 
     if (selected && !restoreSelection) {
+      if (!openIds.has(selected)) {
+        const source = newForks.has(selected) && forkSource(selected, list, archived)
+        if (source) placeFork(selected, source.id, list)
+        else ids.push(selected)
+        openIds.add(selected)
+      }
       const owner = ownerOf(selected, list)
       if (ready) {
         const changed = selected !== previousGroupSelection
@@ -838,10 +930,6 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         if (changed) revealWorkspaceFor = owners.has(selected) ? undefined : selected
         else if (ownerArrived || revealWorkspaceFor !== selected) revealWorkspaceFor = undefined
         previousGroupSelection = selected
-      }
-      if (!openIds.has(selected)) {
-        ids.push(selected)
-        openIds.add(selected)
       }
       if (recent[0] !== selected) recent = [selected, ...recent.filter(id => id !== selected)]
     } else if (ready && empty) {
@@ -904,6 +992,12 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     watchCoveredSession(covered)
     for (const id of panelUnread.keys()) if (!openIds.has(id)) panelUnread.delete(id)
     for (const id of finishedUnseen) if (!openIds.has(id)) finishedUnseen.delete(id)
+    for (const [id, updatedAt] of dismissedCompletions) {
+      const row = list.byId[id]
+      if (statusSource || (ready && (!row?.completed || row.running || row.updatedAt !== updatedAt))) dismissedCompletions.delete(id)
+    }
+    for (const id of pendingReads.keys()) if (!openIds.has(id)) pendingReads.delete(id)
+    const watchingAccess = new Set<string>()
     const tabs: SessionTab[] = []
     for (const id of ids) {
       const owner = ownerOf(id, list)
@@ -911,6 +1005,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       const title = sessionTitle(row)
       const { hostStatus, running, subagentRunning, pendingInteraction, request } = activity(id)
       const previous = previousTabs.get(id)
+      if (running) pendingReads.delete(id)
       // Use the selection from this same host update, even if React is still
       // showing the preceding tab. A panel can cover a selected conversation.
       const background = id !== selected || panel != null || !!foreground
@@ -921,25 +1016,43 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       // The running flag and turn/end can arrive in either order. Keep the
       // reminder across other panels and chats until this chat is actually shown.
       // Once an uncovered chat has a real host reminder, follow its read marks again.
-      if ((id === selected && panel === null) || (running && !previous?.running)
+      const watch = coveredWatch?.id === id ? coveredWatch : undefined
+      const ended = watch?.completion === 'end'
+      if (watch && (running || ended)) watch.completion = undefined
+      if ((id === selected && panel === null) || (running && !previous?.running && !ended)
         || (id !== covered && hostStatus?.completionUnread)) {
         panelUnread.delete(id)
       } else if (id === covered && row && !running && previous?.running && !panelUnread.has(id)) {
-        panelUnread.set(id, hostStatus?.completionFailed ? 'failed' : 'done')
+        const result = hostStatus?.completionFailed ? 'failed' : 'done'
+        panelUnread.set(id, result)
+        if (watch) watch.completion = result
       }
       if (statusSource || running || id === selected) finishedUnseen.delete(id)
       // The 0.1 catalog remembers completions even when both running updates arrive before sync.
-      else if (row && (row.completed || previous?.running)) finishedUnseen.add(id)
+      else if (row && (previous?.running || (row.completed && !dismissedCompletions.has(id)))) finishedUnseen.add(id)
       let unread: SessionTab['unread']
-      if (!running && hostStatus?.completionUnread) unread = hostStatus.completionFailed ? 'failed' : 'done'
-      else if (!running && panelUnread.has(id)) unread = panelUnread.get(id)
+      if (!running && hostStatus?.completionUnread) {
+        // A shared reminder may still describe an older result. Never let
+        // "mark all" consume an error already reported by the covered chat.
+        unread = hostStatus.completionFailed || panelUnread.get(id) === 'failed' ? 'failed' : 'done'
+      } else if (!running && panelUnread.has(id)) unread = panelUnread.get(id)
       else if (finishedUnseen.has(id)) unread = 'done'
+      const canMarkRead = ready && unread && !pendingInteraction && !subagentRunning && !restoringTabIds?.has(id)
+        && (!hostStatus?.completionUnread || sharedReadAllowed(id, watchingAccess))
+      const parent = forkSource(id, list, archived)
       tabs.push({
         id, title, workspaceId: owner, running, ...(pinnedIds.has(id) && { pinned: true }),
+        ...(parent && { forkSource: parent }),
         ...(pendingPins.has(id) && { pinPending: true }),
         ...(!running && subagentRunning && { subagentRunning }),
         ...(unread && { unread }), ...(pendingInteraction && { pendingInteraction }),
+        ...(canMarkRead && { canMarkRead: true }),
       })
+    }
+    for (const [id, access] of readAccess) {
+      if (watchingAccess.has(id)) continue
+      access.stop()
+      readAccess.delete(id)
     }
     // A newly pinned open tab leads its group. Keep manual tab order on
     // ordinary updates and reloads, independently of the sidebar's sort mode.
@@ -958,7 +1071,9 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
         ...(recent.length && { recent }),
         ...(collapsedWorkspaceIds.length && { collapsedWorkspaceIds }),
         ...(pendingOwners.size && { pendingOwners: [...pendingOwners] }),
+        ...(forkSources.size && { forkSources: [...forkSources] }),
         ...(finishedUnseen.size && { unread: [...finishedUnseen] }),
+        ...(dismissedCompletions.size && { dismissedCompletions: [...dismissedCompletions].filter(([id]) => openIds.has(id)) }),
         ...(panelUnread.size && { panelUnread: [...panelUnread] }),
       }
       const serialized = JSON.stringify(state)
@@ -976,8 +1091,9 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     const sameTabs = tabs.length === snapshot.tabs.length && tabs.every((tab, index) => {
       const previous = snapshot.tabs[index]
       return previous?.id === tab.id && previous.title === tab.title && previous.running === tab.running
+        && previous.forkSource?.id === tab.forkSource?.id && previous.forkSource?.title === tab.forkSource?.title
         && previous.workspaceId === tab.workspaceId && previous.unread === tab.unread && previous.pinned === tab.pinned
-        && previous.pinPending === tab.pinPending
+        && previous.pinPending === tab.pinPending && previous.canMarkRead === tab.canMarkRead
         && previous.pendingInteraction === tab.pendingInteraction && previous.subagentRunning === tab.subagentRunning
     })
     catalogRevision++
@@ -1017,6 +1133,13 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
   }
 
   const stops = [sessions.list.subscribe(sessionChanged), workspaces.list.subscribe(schedule)]
+  stops.push(observeForks(uiWorkspace, (child, source) => {
+    // Sidebar forks need not open at all. Keep the link independently of the
+    // one-time insertion, even if the child was selected before the reply.
+    forkSources.set(child, source)
+    if (!ids.includes(child)) newForks.add(child)
+    schedule()
+  }))
   let stopWatchingPanels = awaitingPanelIds ? navigation?.subscribe(schedule) : undefined
   // Some hosts leave the session catalog pending while offline. Registered pages can still open.
   const catalogTimer = awaitingPanelIds && ids.length ? setTimeout(releasePanels, PANEL_CATALOG_WAIT_LIMIT_MS) : undefined
@@ -1034,15 +1157,8 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     if (disposed) return
     navigate(id)
     if (forkedFrom && forkedFrom !== id) {
-      const others = ids.filter(other => other !== id)
-      const sourceIndex = others.indexOf(forkedFrom)
-      if (sourceIndex >= 0) {
-        others.splice(sourceIndex + 1, 0, id)
-        ids = others
-        // The fork is published before its workspace membership feed necessarily arrives.
-        const workspace = ownerOf(forkedFrom, sessions.list.getSnapshot())
-        if (workspace) pendingOwners.set(id, workspace)
-      }
+      forkSources.set(id, forkedFrom)
+      placeFork(id, forkedFrom, sessions.list.getSnapshot())
     }
     sync()
   }
@@ -1158,6 +1274,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     const signal = layout.beginNavigation()
     if (previous) previous.signal = signal
     change.target = target
+    change.fromFork = undefined
     // Selecting another visible tab or a neighbor after closing the provisional
     // selection only changes focus. The remaining tabs still belong to the batch.
     if (change.restore && !displayed.tabs.some(tab => tab.id === target)) change.restore = undefined
@@ -1238,6 +1355,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
       keepNewPins(change)
       const { target, plan } = projectSelection(change)
       if (target !== undefined) {
+        if (change.fromFork && !isForkSource(change.fromFork, target)) throw new Error('Fork source unavailable')
         const remaining = change.remainingPanel && panelAfterLastSession(change.remainingPanel)
         navigateEditedSession(target, !change.openPage, target === null ? remaining ?? EMPTY_PANEL_ID : undefined)
       } else closedOnDeparture = departureAfterClose(change.closed)
@@ -1284,13 +1402,20 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     return applyAfterPaint(change, afterPaint)
   }
 
-  function openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void> {
+  function isForkSource(child: string, source: string | null) {
+    const archived = new Set(workspaces.list.getSnapshot().archivedSessionIds)
+    return forkSource(child, sessions.list.getSnapshot(), archived)?.id === source
+  }
+
+  function openAfterPaint(id: string, afterPaint: () => Promise<void>, fromFork?: string): Promise<void> {
     if (disposed) return Promise.resolve()
+    if (fromFork && !isForkSource(fromFork, id)) return Promise.reject(new Error('Fork source unavailable'))
     const change = currentEdits()
     change.closed.delete(id)
     change.backgroundClosed.delete(id)
     change.bulkClosed?.delete(id)
     selectAfterPaint(change, id, true)
+    change.fromFork = fromFork
     return applyAfterPaint(change, afterPaint)
   }
 
@@ -1361,6 +1486,50 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     }
     commitClosed(closeBatch(snapshot.tabs, closing, pendingOwners))
     sync()
+  }
+
+  function sharedReadAllowed(id: string, watching: Set<string>): boolean {
+    if (!statusSource?.mark || !statusSource.readingReady?.getSnapshot()) return false
+    let access = readAccess.get(id)
+    if (!access) {
+      const source: Observable<boolean> | undefined = ctx.get?.('remoteAccess')?.source('session', id, 'sessionStatus/mark')
+      if (!source) return true
+      // Different session permissions can share the same host listener set.
+      access = { source, stop: source.subscribe(() => schedule()) }
+      readAccess.set(id, access)
+    }
+    watching.add(id)
+    return access.source.getSnapshot()
+  }
+
+  async function markRead(id: string, expected: 'done' | 'failed'): Promise<void> {
+    if (disposed) return
+    // Revalidate the exact task group even when its update hasn't painted yet.
+    if (queued) sync()
+    const tab = snapshot.tabs.find(tab => tab.id === id)
+    if (!tab?.canMarkRead || tabState(tab) !== expected || edits?.closed.has(id)) return
+    const pending = pendingReads.get(id)
+    if (pending) return pending
+    const source = statusSource
+    if (source?.getSnapshot().get(id)?.completionUnread) {
+      if (!source.mark) return
+      // The host feed owns shared reminders. Only retire a matching local
+      // panel reminder after success, never project a write reply as new state.
+      const write = source.mark(id, false)
+      pendingReads.set(id, write)
+      try {
+        await write
+        if (pendingReads.get(id) !== write) return
+      } finally {
+        if (pendingReads.get(id) === write) pendingReads.delete(id)
+      }
+    }
+    if (!source) {
+      const row = sessions.list.getSnapshot().byId[id]
+      if (row?.completed) dismissedCompletions.set(id, row.updatedAt)
+    }
+    const panel = panelUnread.delete(id)
+    if (finishedUnseen.delete(id) || panel) sync()
   }
 
   function pinAccess(id: string, pinned: boolean): Observable<boolean> {
@@ -1657,18 +1826,27 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     },
     open, openAfterPaint, restoreClosedAfterPaint, canRefresh, refresh,
     close, closeAfterPaint, closeGroupAfterPaint, closeToRight, closeToRightAfterPaint,
-    pinAccess, setPinned, move, canMoveBlank, moveBlank, toggleGroup, create,
+    pinAccess, setPinned, markRead, move, canMoveBlank, moveBlank, toggleGroup, create,
     followStatus(source) {
       if (disposed) return () => {}
+      stopStatus?.()
       statusSource = source
       const stop = source.subscribe(schedule)
-      sync()
-      return () => {
+      const stopReady = source.readingReady?.subscribe(schedule)
+      const detach = () => {
+        if (stopStatus !== detach) return
         stop()
-        if (statusSource !== source) return
+        stopReady?.()
+        for (const access of readAccess.values()) access.stop()
+        readAccess.clear()
+        pendingReads.clear()
+        stopStatus = undefined
         statusSource = undefined
         schedule()
       }
+      stopStatus = detach
+      sync()
+      return detach
     },
     followPendingInteractions(source) {
       if (disposed) return () => {}
@@ -1685,6 +1863,7 @@ export function createTabController(ctx: Context, navigation?: Pick<NavigationTa
     dispose() {
       if (disposed) return
       disposed = true
+      stopStatus?.()
       foreground?.unsubscribe()
       foreground = undefined
       pendingCreations.clear()

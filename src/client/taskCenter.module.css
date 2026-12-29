@@ -130,12 +130,38 @@ button.trigger:hover, button.trigger[aria-expanded='true'] { background: var(--t
 .header strong { font-size: 15px; white-space: nowrap; }
 .header span, .heading, .empty, .caption span:last-child { color: var(--muted); }
 .header button { margin-inline-start: auto; padding: 6px; }
+.error { padding: 8px 18px 0; color: var(--dsw-alias-state-error-primary, CanvasText); }
 .rows { padding: 0 7px 10px; overflow: auto; overscroll-behavior: contain; scroll-padding-top: 36px; }
-.heading { position: sticky; top: 0; z-index: 1; padding: 13px 11px 4px; background: var(--surface); font-weight: 600; }
+.heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; padding: 13px 11px 4px; background: var(--surface); font-weight: 600; }
 .heading span { margin-inline-start: 4px; font-weight: 400; }
+.heading .markAll {
+  margin-block: -4px;
+  margin-inline: auto -7px;
+  padding: 4px 7px;
+  font-weight: 500;
+  color: var(--dsw-alias-state-business-primary, Highlight);
+}
+.task { position: relative; }
 .row { gap: 11px; text-align: start; width: 100%; padding: 6px 11px; box-sizing: border-box; }
 .indicator { display: grid; place-items: center; flex: none; width: 17px; }
 .state { flex: none; color: var(--dsw-alias-label-tertiary, GrayText); }
+.task .mark {
+  position: absolute;
+  inset-inline-end: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  justify-content: center;
+  color: var(--muted);
+}
+.task:has(.mark) .state { min-width: 24px; text-align: end; opacity: 0; }
+.panel button[aria-disabled='true'] { opacity: .5; cursor: progress; }
+@media (hover: hover) and (pointer: fine) {
+  .task:not(:hover, :has(:focus-visible, [aria-busy='true'])) .state { opacity: 1; }
+  .task:not(:hover, :has(:focus-visible, [aria-busy='true'])) .mark { opacity: 0; pointer-events: none; }
+}
 .caption { min-width: 0; flex: 1; }
 .caption span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .caption span:first-child { font-size: 14px; font-weight: 500; }

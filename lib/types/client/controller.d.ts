@@ -13,10 +13,13 @@ export interface SessionTab {
     readonly subagentRunning?: boolean;
     readonly pendingInteraction?: 'approval' | 'plan-review' | 'question';
     readonly workspaceId: string;
+    readonly forkSource?: Pick<SessionTab, 'id' | 'title'>;
     readonly pinned?: true;
     readonly pinPending?: true;
     /** An unread completion or a session the user marked unread. */
     readonly unread?: 'done' | 'failed';
+    /** This unread item currently allows marking read without switching tabs. */
+    readonly canMarkRead?: true;
 }
 export type ClosedTab = Pick<SessionTab, 'id' | 'title' | 'workspaceId' | 'pinned'>;
 /** A pin request can still succeed while the user closes the rest of a group. */
@@ -30,13 +33,16 @@ interface PendingInteraction {
         readonly state?: string;
     };
 }
-/** The subset of the 0.2 `uiSession.sessionStatus` table read here. */
+/** Earlier session status tables expose reminders without a write API. */
 export type SessionStatusSource = Observable<ReadonlyMap<string, {
     readonly running?: boolean;
     readonly pendingInteraction?: PendingInteraction;
     readonly completionUnread: boolean;
     readonly completionFailed?: boolean;
-}>>;
+}>> & {
+    readonly readingReady?: Observable<boolean>;
+    mark?(id: string, unread: boolean): Promise<void>;
+};
 type PendingInteractionSource = Observable<ReadonlyMap<string, PendingInteraction>>;
 type TaskRequestListener = (arrivals: readonly string[], superseded: readonly string[]) => void;
 export interface TabWorkspace {
@@ -90,11 +96,12 @@ export interface TabController {
     selectPanel(id: string | null): void;
     /** A fork opens after its source, respecting the workspace's pinned section. */
     open(id: string, forkedFrom?: string): void;
-    openAfterPaint(id: string, afterPaint: () => Promise<void>): Promise<void>;
+    openAfterPaint(id: string, afterPaint: () => Promise<void>, fromFork?: string): Promise<void>;
     restoreClosedAfterPaint(target: string | symbol, afterPaint: () => Promise<void>): Promise<void>;
     /** Permission for the requested sidebar action, including host capability. */
     pinAccess(id: string, pinned: boolean): Observable<boolean>;
     setPinned(id: string, pinned: boolean): Promise<void>;
+    markRead(id: string, expected: 'done' | 'failed'): Promise<void>;
     canRefresh(id: string): boolean;
     refresh(id: string): Promise<void>;
     close(id: string): void;

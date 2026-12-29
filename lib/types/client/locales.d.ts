@@ -8,6 +8,10 @@ export declare const zh: {
     readonly 'tasks.done': "其他未读";
     readonly 'tasks.error': "运行出错";
     readonly 'tasks.unread': "未读";
+    readonly 'tasks.markRead': "标为已读";
+    readonly 'tasks.markReadLabel': "将「{name}」标为已读";
+    readonly 'tasks.markAllRead': "全部标为已读";
+    readonly 'tasks.markFailed': "{count} 个会话未能标为已读，请重试。";
     readonly 'tasks.subagent': "子任务运行中";
     readonly 'tasks.current': "当前";
     readonly 'tasks.empty': "暂无进行中或待查看的会话";
@@ -42,6 +46,8 @@ export declare const zh: {
     readonly 'menu.closeRightInGroup': "关闭右侧同组标签";
     readonly 'tab.untitled': "新会话";
     readonly 'tab.lastActive': "最近活动：{time}";
+    readonly 'tab.forkFrom': "分叉自：{name}";
+    readonly 'tab.returnToSource': "返回原会话";
     readonly 'tab.running': "进行中";
     readonly 'tab.waitingAnswer': "等待回答";
     readonly 'tab.waitingApproval': "等待审批";
